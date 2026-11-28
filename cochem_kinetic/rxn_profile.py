@@ -39,6 +39,7 @@ import numpy as np
 from cochem_kinetic.chem312_specs import (
     ELEMENTARY_STATIONARY_STATES,
     STATIONARY_STATES,
+    check_nuclear_clash,
     formula_from_symbols,
     masses_from_symbols,
     read_xyz,
@@ -1202,6 +1203,13 @@ def run_pyscf_single_point(
     + Grimme D3(0), distinct from Lin et al. 2013 reparameterized wB97X-D3) and
     returns full electronic/solvation/dispersion telemetry.
     """
+    # Pre-DFT element-aware nuclear-clash guard (rejects collapsed MLFF geometries before SCF)
+    clash_report = check_nuclear_clash(symbols, coords)
+    if clash_report["has_clash"]:
+        raise ValueError(
+            f"Unphysical nuclear clash rejected before DFT single point: {clash_report['summary']}"
+        )
+
     eff_solvent, eff_eps = resolve_solvent_eps(solvent_name, eps)
     phase_mode = "gas" if (solvation_model.lower() == "gas" or eff_solvent in {"gas", "vacuum"}) else solvation_model.lower()
 
@@ -1331,6 +1339,7 @@ def run_pyscf_single_point(
         "n_electrons": int(mol.nelectron),
         "charge": int(charge),
         "multiplicity": int(multiplicity),
+        "min_interatomic_dist_ang": clash_report["min_dist_ang"],
         "pyscf_version": getattr(pyscf, "__version__", "unknown"),
         "dispersion_version": disp_version,
         "gpu4pyscf_version": gpu4pyscf_version,
@@ -1381,18 +1390,34 @@ def assemble_and_export_profile(
     )
     input_mode = str(metadata.get("input_mode") or "5pt_explicit")
 
+    # Always verify live assembled coordinates before exporting ts_polished.xyz or energies
+    # (never trust cached DFT dicts over the actual coordinates on disk).
+    unphysical_geometries: dict[str, Any] = {}
+    for st in ordered_states:
+        entry = states_data[st]
+        clash_info = check_nuclear_clash(
+            entry["symbols"], np.asarray(entry["coords"], dtype=np.float64)
+        )
+        if clash_info["has_clash"]:
+            unphysical_geometries[st] = clash_info
+
     # Export converged XYZs
     xyz_paths: dict[str, Path] = {}
     for st in ordered_states:
         entry = states_data[st]
+        e_label = (
+            "FAILED_UNPHYSICAL_GEOMETRY"
+            if st in unphysical_geometries
+            else entry.get("dft", {}).get("e_tot_ha", "PENDING")
+        )
         comment = (
             f"{case_name} | {st} | Q={stoich_report['charge']} M={stoich_report['multiplicity']} "
-            f"| E_DFT_Ha={entry.get('dft', {}).get('e_tot_ha', 'PENDING')}"
+            f"| E_DFT_Ha={e_label}"
         )
         p = write_xyz(xyz_dir / f"{st}.xyz", entry["symbols"], np.asarray(entry["coords"], dtype=np.float64), comment)
         xyz_paths[st] = p
 
-    # Export top-level ts_polished.xyz for the primary (or highest-energy) TS state
+    # Export top-level ts_polished.xyz ONLY when the primary TS passes nuclear-clash verification
     ts_states = [s for s in ordered_states if s.startswith("TS")]
     primary_ts_state: str | None = None
     if "TS" in states_data:
@@ -1400,7 +1425,13 @@ def assemble_and_export_profile(
     elif ts_states:
         def _ts_sort_energy(st_name: str) -> float:
             d = states_data[st_name].get("dft", {})
-            if d.get("converged") and "e_tot_ha" in d and math.isfinite(float(d["e_tot_ha"])):
+            if (
+                st_name not in unphysical_geometries
+                and d.get("converged")
+                and "e_tot_ha" in d
+                and d["e_tot_ha"] is not None
+                and math.isfinite(float(d["e_tot_ha"]))
+            ):
                 return float(d["e_tot_ha"])
             h = states_data[st_name].get("hessian", {})
             return float(h.get("aimnet2_energy_ha", float("-inf")))
@@ -1408,28 +1439,38 @@ def assemble_and_export_profile(
         primary_ts_state = max(ts_states, key=_ts_sort_energy)
 
     ts_polished_path: Path | None = None
+    ts_polished_rejected_reason: str | None = None
     if primary_ts_state is not None:
-        ts_entry = states_data[primary_ts_state]
-        ts_thermo = ts_entry.get("hessian", {}).get("thermo", {})
-        ts_imag_list = ts_thermo.get("imag_freqs_cm1", [])
-        ts_imag_lbl = f"{ts_imag_list[0]:.2f} cm^-1" if ts_imag_list else "none"
-        ts_comment = (
-            f"{case_name} | {primary_ts_state} ({pathway_mode}) | Q={stoich_report['charge']} "
-            f"M={stoich_report['multiplicity']} | N_imag={ts_thermo.get('n_imag', -1)} ({ts_imag_lbl}) "
-            f"| E_DFT_Ha={ts_entry.get('dft', {}).get('e_tot_ha', 'PENDING')}"
-        )
-        ts_polished_path = write_xyz(
-            out / "ts_polished.xyz",
-            ts_entry["symbols"],
-            np.asarray(ts_entry["coords"], dtype=np.float64),
-            ts_comment,
-        )
+        if primary_ts_state in unphysical_geometries:
+            ts_polished_rejected_reason = (
+                f"Primary TS state '{primary_ts_state}' failed nuclear-clash verification: "
+                f"{unphysical_geometries[primary_ts_state]['summary']}"
+            )
+            stale_ts = out / "ts_polished.xyz"
+            if stale_ts.is_file():
+                stale_ts.unlink()
+        else:
+            ts_entry = states_data[primary_ts_state]
+            ts_thermo = ts_entry.get("hessian", {}).get("thermo", {})
+            ts_imag_list = ts_thermo.get("imag_freqs_cm1", [])
+            ts_imag_lbl = f"{ts_imag_list[0]:.2f} cm^-1" if ts_imag_list else "none"
+            ts_comment = (
+                f"{case_name} | {primary_ts_state} ({pathway_mode}) | Q={stoich_report['charge']} "
+                f"M={stoich_report['multiplicity']} | N_imag={ts_thermo.get('n_imag', -1)} ({ts_imag_lbl}) "
+                f"| E_DFT_Ha={ts_entry.get('dft', {}).get('e_tot_ha', 'PENDING')}"
+            )
+            ts_polished_path = write_xyz(
+                out / "ts_polished.xyz",
+                ts_entry["symbols"],
+                np.asarray(ts_entry["coords"], dtype=np.float64),
+                ts_comment,
+            )
 
     # Reference state R
     ref = states_data.get("R", {})
     ref_dft = ref.get("dft", {})
     ref_thermo = ref.get("hessian", {}).get("thermo", {})
-    ref_converged = bool(ref_dft.get("converged", False))
+    ref_converged = bool(ref_dft.get("converged", False)) and ("R" not in unphysical_geometries)
     ref_e_ha = float(ref_dft["e_tot_ha"]) if ref_converged else float("nan")
     ref_h_ha = (ref_e_ha + float(ref_thermo["h_corr_ha"])) if (ref_converged and "h_corr_ha" in ref_thermo) else float("nan")
     ref_g_rrho_ha = (ref_e_ha + float(ref_thermo["g_corr_rrho_ha"])) if (ref_converged and "g_corr_rrho_ha" in ref_thermo) else float("nan")
@@ -1441,7 +1482,8 @@ def assemble_and_export_profile(
         dft = entry.get("dft", {})
         hess = entry.get("hessian", {})
         thermo = hess.get("thermo", {})
-        conv = bool(dft.get("converged", False))
+        has_live_clash = st in unphysical_geometries
+        conv = bool(dft.get("converged", False)) and (not has_live_clash)
 
         e_ha = float(dft["e_tot_ha"]) if conv else float("nan")
         zpe_ha = float(thermo["zpe_ha"]) if "zpe_ha" in thermo else float("nan")
@@ -1478,10 +1520,15 @@ def assemble_and_export_profile(
                 item0 = bond_activity[0]
                 top_co = f"{item0['label']}={item0['distance_ang']:.3f}A"
 
+        row_status = (
+            "FAILED_UNPHYSICAL_GEOMETRY"
+            if has_live_clash
+            else ("CONVERGED" if conv else str(dft.get("status") or "PENDING"))
+        )
         rows.append(
             {
                 "state": st,
-                "status": "CONVERGED" if conv else "PENDING",
+                "status": row_status,
                 "n_atoms": stoich_report["n_atoms"],
                 "charge": stoich_report["charge"],
                 "multiplicity": stoich_report["multiplicity"],
@@ -1581,13 +1628,28 @@ def assemble_and_export_profile(
     clean_states: dict[str, Any] = {}
     for st in ordered_states:
         entry = states_data[st]
+        raw_dft = dict(entry.get("dft", {}))
+        if st in unphysical_geometries:
+            clash_info = unphysical_geometries[st]
+            raw_dft.update(
+                {
+                    "converged": False,
+                    "status": "FAILED_UNPHYSICAL_GEOMETRY",
+                    "e_tot_ha": None,
+                    "nuclear_clash": clash_info,
+                    "error": (
+                        raw_dft.get("error")
+                        or f"Live coordinate nuclear-clash guard rejected state '{st}': {clash_info['summary']}"
+                    ),
+                }
+            )
         clean_states[st] = {
             "xyz_file": f"geometries/{st}.xyz",
             "hessian": {
                 hk: hv for hk, hv in entry.get("hessian", {}).items() if hk != "imag_mode_cart"
             },
-            "dft": entry.get("dft", {}),
-            "dft_cpu_benchmark": entry.get("dft_cpu_benchmark"),
+            "dft": raw_dft,
+            "dft_cpu_benchmark": None if st in unphysical_geometries else entry.get("dft_cpu_benchmark"),
         }
 
     ts_n_imag_by_state: dict[str, int] = {
@@ -1606,6 +1668,12 @@ def assemble_and_export_profile(
     metadata_out = dict(metadata)
     metadata_out.setdefault("pressure_atm", eff_pressure_atm)
 
+    ts_all_first_order = bool(
+        ts_states
+        and all(v == 1 for v in ts_n_imag_by_state.values())
+        and not any(st in unphysical_geometries for st in ts_states)
+    )
+
     results_payload: dict[str, Any] = {
         "schema_version": "cochem.kinetic.rxn-profile/1",
         "case_name": case_name,
@@ -1616,7 +1684,7 @@ def assemble_and_export_profile(
         "stationary_points": ordered_states,
         "ts_n_imaginary_modes": ts_n_imag_value,
         "ts_n_imaginary_modes_by_state": ts_n_imag_by_state,
-        "ts_all_first_order": bool(ts_states and all(v == 1 for v in ts_n_imag_by_state.values())),
+        "ts_all_first_order": ts_all_first_order,
         "primary_ts_state": primary_ts_state,
         "metadata": metadata_out,
         "stoichiometry": stoich_report,
@@ -1624,6 +1692,10 @@ def assemble_and_export_profile(
         "states": clean_states,
         "irc_verification": clean_irc,
     }
+    if unphysical_geometries:
+        results_payload["unphysical_geometries"] = unphysical_geometries
+    if ts_polished_rejected_reason is not None:
+        results_payload["ts_polished_rejected_reason"] = ts_polished_rejected_reason
     if metadata.get("intermediate_discovery") is not None:
         results_payload["intermediate_discovery"] = metadata["intermediate_discovery"]
     if metadata.get("ts_diagnostics") is not None:

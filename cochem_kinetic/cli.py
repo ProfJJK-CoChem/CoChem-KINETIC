@@ -28,6 +28,7 @@ import numpy as np
 from cochem_kinetic.chem312_specs import (
     ELEMENTARY_STATIONARY_STATES,
     STATIONARY_STATES,
+    check_nuclear_clash,
     get_builtin_spec,
     list_builtin_specs,
     read_xyz,
@@ -89,8 +90,9 @@ def _build_ts_diagnostics(
     ts_states: tuple[str, ...],
     opt_logs: dict[str, Any],
     hessians: dict[str, Any],
+    geometries: dict[str, tuple[list[str], np.ndarray]] | None = None,
 ) -> dict[str, Any]:
-    """Builds honest TS convergence diagnostics without fabricating N_imag == 1."""
+    """Builds honest TS convergence diagnostics without fabricating N_imag == 1 or masking clashes."""
     diag: dict[str, Any] = {}
     for ts_name in ts_states:
         opt_info = opt_logs.get(ts_name, {})
@@ -100,18 +102,34 @@ def _build_ts_diagnostics(
         fmax_val = float(opt_info.get("fmax_ev_ang", hessians.get(ts_name, {}).get("fmax_ev_ang", float("nan"))))
         is_first_order = n_imag == 1
         grad_ok = bool(opt_info.get("converged", False))
-        status = "CONVERGED_FIRST_ORDER_SADDLE" if (grad_ok and is_first_order) else "FAILED_SADDLE_CONVERGENCE"
+        clash_report: dict[str, Any] | None = None
+        geom_ok = True
+        if geometries is not None and ts_name in geometries:
+            syms, coords = geometries[ts_name]
+            clash_report = check_nuclear_clash(syms, coords)
+            geom_ok = not clash_report["has_clash"]
+        if not geom_ok:
+            status = "FAILED_UNPHYSICAL_GEOMETRY"
+        elif grad_ok and is_first_order:
+            status = "CONVERGED_FIRST_ORDER_SADDLE"
+        else:
+            status = "FAILED_SADDLE_CONVERGENCE"
         entry: dict[str, Any] = {
             "status": status,
             "method": opt_info.get("method", "unknown"),
             "gradient_converged": grad_ok,
+            "geometry_valid": geom_ok,
             "fmax_ev_ang": fmax_val,
             "n_imag": n_imag,
             "imag_freqs_cm1": imag_freqs,
-            "is_first_order_saddle": is_first_order,
+            "is_first_order_saddle": bool(is_first_order and geom_ok),
         }
-        if not (grad_ok and is_first_order):
+        if clash_report is not None:
+            entry["nuclear_clash"] = clash_report
+        if not (grad_ok and is_first_order and geom_ok):
             reasons: list[str] = []
+            if not geom_ok and clash_report is not None:
+                reasons.append(f"Unphysical nuclear clash detected: {clash_report['summary']}")
             if not grad_ok:
                 reasons.append(f"TS optimizer did not meet gradient fmax tolerance (fmax={fmax_val:.5f} eV/A)")
             if not is_first_order:
@@ -323,7 +341,12 @@ def _run_mlff_stage(
         )
 
     ts_names = tuple(ts_name for ts_name, _, _ in ts_pairs)
-    ts_diagnostics = _build_ts_diagnostics(ts_names, opt_logs, hessians)
+    ts_diagnostics = _build_ts_diagnostics(
+        ts_names,
+        opt_logs,
+        hessians,
+        geometries={ts_name: (symbols, relaxed[ts_name]) for ts_name in ts_names},
+    )
 
     # Write top-level ts_polished.xyz for the primary/highest-energy TS right after MLFF stage
     primary_ts = "TS" if "TS" in relaxed else max(ts_names, key=lambda s: float(hessians[s]["aimnet2_energy_ev"]))
@@ -428,6 +451,23 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
         syms = loaded[st]["symbols"]
         coords = loaded[st]["coords"]
         primary_engine = "gpu" if args.dft_engine in {"gpu", "both"} else "cpu"
+        clash_report = check_nuclear_clash(syms, coords)
+        if clash_report["has_clash"]:
+            msg = f"Pre-DFT nuclear clash guard rejected state '{st}': {clash_report['summary']}"
+            logger.warning("%s — skipping PySCF DFT single point.", msg)
+            dft_results[st] = {
+                "engine": primary_engine,
+                "converged": False,
+                "status": "FAILED_UNPHYSICAL_GEOMETRY",
+                "error": msg,
+                "nuclear_clash": clash_report,
+                "e_tot_ha": None,
+                "basis": args.basis,
+                "xc": args.xc,
+                "disp": args.disp.lower() if args.disp else "none",
+                "wall_seconds": 0.0,
+            }
+            continue
         dft_results[st] = run_pyscf_single_point(
             symbols=syms,
             coords=coords,
