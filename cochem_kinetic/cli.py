@@ -5,7 +5,8 @@ Registered via [project.scripts] in pyproject.toml.
 
 Subcommands:
   - rxn-profile     : Run or stage a 5-stationary-point charge-aware reaction profile
-                      (AIMNet2 CI-NEB + P-RFO/Sella TS + Hessian + IRC + PySCF DF-wB97X-D3(0)/def2-TZVPP + PCM).
+                      (AIMNet2 CI-NEB + P-RFO/Sella TS + Hessian + IRC + PySCF Method Matrix v4
+                      DF-wB97M-V/def2-TZVPP [native VV10, no Grimme D3/D4] + PCM).
   - validate-stoich : Strictly validate atom, element, charge, spin, and clash balance across XYZs.
   - list-specs      : List built-in CHEM 312 Spring 2027 balanced reaction specifications.
 """
@@ -39,6 +40,8 @@ from cochem_kinetic.chem312_specs import (
 )
 from cochem_kinetic.rxn_profile import (
     ALL_CANDIDATE_STATES,
+    DEFAULT_DFT_DISP,
+    DEFAULT_DFT_XC,
     analyze_stationary_point_aimnet2,
     assemble_and_export_profile,
     build_aimnet2_calculator,
@@ -47,6 +50,7 @@ from cochem_kinetic.rxn_profile import (
     load_reaction_inputs,
     optimize_ts_aimnet2,
     relax_minimum_aimnet2,
+    resolve_dft_dispersion,
     resolve_state_xyz_path,
     run_cineb_aimnet2,
     run_pyscf_single_point,
@@ -446,6 +450,7 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
 
     dft_results: dict[str, Any] = {}
     cpu_benchmarks: dict[str, Any] = {}
+    dft_disp = resolve_dft_dispersion(args.xc, args.disp)
 
     for st in active_states:
         syms = loaded[st]["symbols"]
@@ -464,7 +469,8 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
                 "e_tot_ha": None,
                 "basis": args.basis,
                 "xc": args.xc,
-                "disp": args.disp.lower() if args.disp else "none",
+                "disp": dft_disp["disp"],
+                "nlc": dft_disp["nlc"] or "none",
                 "wall_seconds": 0.0,
             }
             continue
@@ -536,6 +542,7 @@ def _run_assemble_stage(
         }
 
     eff_solvent, eff_eps = resolve_solvent_eps(args.solvent, args.eps)
+    dft_disp = resolve_dft_dispersion(args.xc, args.disp)
     eff_eq = eq or mlff_data.get("reaction_equation") or (
         "R -> TS -> P" if active_states == ELEMENTARY_STATIONARY_STATES else "R -> TS1 -> Int_tet -> TS2 -> P"
     )
@@ -554,7 +561,8 @@ def _run_assemble_stage(
         "pressure_atm": pressure_atm,
         "basis": args.basis,
         "xc": args.xc,
-        "disp": args.disp,
+        "disp": dft_disp["disp"],
+        "nlc": dft_disp["nlc"] or "none",
         "solvation_model": args.solvation_model,
         "solvent_name": eff_solvent,
         "eps": eff_eps,
@@ -636,6 +644,8 @@ def _require_executable_python(executable: str, label: str) -> str:
 
 def _cmd_rxn_profile(args: argparse.Namespace) -> int:
     pressure_atm = _validated_pressure_atm(args)
+    # Method Matrix v4 Guard G7: fail closed on VV10 + Grimme dispersion before any MLFF/DFT work
+    resolve_dft_dispersion(args.xc, args.disp)
     spec = get_builtin_spec(args.spec) if args.spec else None
     charge = args.charge if args.charge is not None else (spec["charge"] if spec else 0)
     mult = args.multiplicity if args.multiplicity is not None else (spec["multiplicity"] if spec else 1)
@@ -789,8 +799,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ideal-gas reference pressure in atm for RRHO/qRRHO thermochemistry (must be > 0; default: 1.0).",
     )
     p_rxn.add_argument("--basis", "--dft-basis", dest="basis", type=str, default="def2-tzvpp")
-    p_rxn.add_argument("--xc", type=str, default="wb97x")
-    p_rxn.add_argument("--disp", type=str, default="d3zero")
+    p_rxn.add_argument(
+        "--xc",
+        type=str,
+        default=DEFAULT_DFT_XC,
+        help=(
+            "PySCF exchange-correlation functional (default: wb97m_v, Method Matrix v4 wB97M-V). "
+            "VV10 functionals (wb97m_v, wb97x_v) automatically enable nonlocal VV10 (mf.nlc='vv10'). "
+            "Other Method Matrix v4 options: r2scan (+ --disp d4), b3lypg (+ --disp d3bj)."
+        ),
+    )
+    p_rxn.add_argument(
+        "--disp",
+        type=str,
+        default=DEFAULT_DFT_DISP,
+        help=(
+            "Grimme dispersion for non-VV10 functionals: none, d3bj, d4, d3zero (default: none). "
+            "Guard G7 rejects any Grimme dispersion with wb97m_v/wb97x_v (VV10 double-counting)."
+        ),
+    )
     p_rxn.add_argument("--solvation-model", choices=["pcm", "ddcosmo", "gas"], default="pcm")
     p_rxn.add_argument("--dft-engine", choices=["cpu", "gpu", "both"], default="cpu")
     p_rxn.add_argument("--grid-level", type=int, default=3)

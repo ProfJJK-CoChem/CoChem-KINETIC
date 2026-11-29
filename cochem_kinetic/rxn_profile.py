@@ -19,8 +19,9 @@ Stages:
      Grimme qRRHO thermochemistry.
   4. Bidirectional mass-weighted IRC connectivity verification (IRCTracerEngine)
      confirming < 0.15 A heavy-atom RMSD and identical covalent bond graphs.
-  5. PySCF / GPU4PySCF DF-wB97X-D3(0)/def2-TZVPP (or def2-SVP) + PCM/ddCOSMO single-point
-     energies, wall-clock timing telemetry, CSV/Markdown tables, and SHA-256 manifest.
+  5. PySCF / GPU4PySCF Method Matrix v4 DF-wB97M-V/def2-TZVPP (or def2-SVP; native
+     nonlocal VV10, no Grimme D3/D4) + PCM/ddCOSMO single-point energies, wall-clock
+     timing telemetry, CSV/Markdown tables, and SHA-256 manifest.
 """
 
 from __future__ import annotations
@@ -1134,44 +1135,81 @@ def verify_ts_irc_aimnet2(
 
 
 # =============================================================================
-# 3. PySCF / GPU4PySCF DF-wB97X-D3(0)/def2-TZVPP + PCM Single-Point Runner
+# 3. PySCF / GPU4PySCF Method Matrix v4 DF-wB97M-V/def2-TZVPP + PCM Single-Point Runner
 # =============================================================================
 
+# Method Matrix v4 default: wB97M-V (Mardirossian & Head-Gordon 2016) with its native
+# nonlocal VV10 correlation and NO Grimme D3/D4 dispersion.
+DEFAULT_DFT_XC = "wb97m_v"
+DEFAULT_DFT_DISP = "none"
 
-def format_dft_method_label(xc: str, disp: str | None) -> str:
+# Functionals whose Libxc definition carries nonlocal VV10 dispersion (mf.nlc = "vv10").
+VV10_FUNCTIONALS = frozenset({"wb97m_v", "wb97m-v", "wb97x_v", "wb97x-v"})
+
+
+def resolve_dft_dispersion(xc: str | None, disp: str | None) -> dict[str, str]:
+    """
+    Resolves the dispersion treatment for an (xc, disp) pair under Method Matrix v4.
+
+    Returns ``{"xc", "disp", "nlc"}`` where ``disp`` is the normalized Grimme key
+    (``"none"`` when absent) and ``nlc`` is ``"vv10"`` for VV10 functionals
+    (wB97M-V, wB97X-V) or ``""`` otherwise.
+
+    Guard G7: VV10 functionals already contain nonlocal dispersion, so explicitly
+    combining them with any Grimme dispersion (d3zero/d3bj/d4/...) double-counts
+    dispersion and raises ``ValueError``.
+    """
+    xc_clean = str(xc or DEFAULT_DFT_XC).strip()
+    disp_key = str(disp or "").strip().lower() or "none"
+    is_vv10 = xc_clean.lower() in VV10_FUNCTIONALS
+    if is_vv10 and disp_key != "none":
+        raise ValueError(
+            f"Method Matrix v4 Guard G7: xc='{xc_clean}' already includes nonlocal VV10 "
+            f"dispersion; combining it with Grimme disp='{disp_key}' double-counts dispersion. "
+            "Use disp='none' for wB97M-V / wB97X-V."
+        )
+    return {"xc": xc_clean, "disp": disp_key, "nlc": "vv10" if is_vv10 else ""}
+
+
+def format_dft_method_label(xc: str | None, disp: str | None) -> str:
     """
     Formats a scientifically exact density-fitted DFT method label.
+
+    Method Matrix v4 functionals are labeled ``DF-wB97M-V`` / ``DF-wB97X-V``
+    (native VV10, Guard G7 rejects any added Grimme dispersion), ``DF-r2SCAN-D4``,
+    and ``DF-B3LYP-D3BJ`` (``b3lypg`` or ``b3lyp`` + ``d3bj``).
 
     In PySCF 2.14 / GPU4PySCF 1.9, ``scf.dispersion.parse_dft`` blacklists the
     Lin et al. (2013) reparameterized ``wb97x_d3`` / ``wb97x-d3`` keys and
     ``pyscf-dispersion`` does not ship a ``wb97xd3`` D3(0) parameter table.
-    Consequently, ``xc="wb97x"`` (Chai & Head-Gordon 2008 bare wB97X, Libxc ID 464)
-    paired with ``disp="d3zero"`` is explicitly labeled ``DF-wB97X-D3(0)`` — never
-    mislabeled as reparameterized ``DF-wB97X-D3``.
+    Consequently, an explicit ``xc="wb97x"`` (Chai & Head-Gordon 2008 bare wB97X,
+    Libxc ID 464, not in Method Matrix v4) paired with ``disp="d3zero"`` is labeled
+    ``DF-wB97X-D3(0)`` — never mislabeled as reparameterized ``DF-wB97X-D3``.
     """
-    xc_clean = str(xc or "wb97x").strip()
-    xc_key = xc_clean.lower()
+    resolved = resolve_dft_dispersion(xc, disp)
+    xc_clean = resolved["xc"]
     xc_display_map = {
         "wb97x": "wB97X",
         "wb97x_v": "wB97X-V",
         "wb97x-v": "wB97X-V",
         "wb97m_v": "wB97M-V",
         "wb97m-v": "wB97M-V",
-        "wb97x-d3bj": "wB97X-D3(BJ)",
-        "wb97m-d3bj": "wB97M-D3(BJ)",
+        "wb97x-d3bj": "wB97X-D3BJ",
+        "wb97m-d3bj": "wB97M-D3BJ",
         "b3lyp": "B3LYP",
+        "b3lypg": "B3LYP",
         "pbe0": "PBE0",
         "r2scan": "r2SCAN",
     }
-    xc_label = xc_display_map.get(xc_key, xc_clean)
+    xc_label = xc_display_map.get(xc_clean.lower(), xc_clean)
 
-    disp_key = str(disp or "").strip().lower()
-    if not disp_key or disp_key == "none":
+    disp_key = resolved["disp"]
+    if disp_key == "none":
         return f"DF-{xc_label}"
 
     disp_display_map = {
         "d3zero": "D3(0)",
-        "d3bj": "D3(BJ)",
+        "d3bj": "D3BJ",
         "d4": "D4",
     }
     disp_label = disp_display_map.get(disp_key, disp_key.upper())
@@ -1184,10 +1222,9 @@ def run_pyscf_single_point(
     charge: int = 0,
     multiplicity: int = 1,
     basis: str = "def2-tzvpp",
-    # Bare 2008 Chai & Head-Gordon wB97X (Libxc ID 464) + Grimme D3(0) -> DF-wB97X-D3(0).
-    # PySCF 2.14 blacklists wb97x_d3/wb97x-d3 in pyscf.scf.dispersion.parse_dft.
-    xc: str = "wb97x",
-    disp: str = "d3zero",
+    # Method Matrix v4: wB97M-V with native nonlocal VV10 (mf.nlc = "vv10"), no Grimme D3/D4.
+    xc: str = DEFAULT_DFT_XC,
+    disp: str | None = DEFAULT_DFT_DISP,
     solvent_name: str = "acetonitrile",
     eps: float | None = None,
     solvation_model: str = "pcm",
@@ -1198,11 +1235,21 @@ def run_pyscf_single_point(
     gas_phase_ftmw_lock: bool = False,
 ) -> dict[str, Any]:
     """
-    Executes a genuine PySCF or GPU4PySCF DF-DFT + D3 + PCM/ddCOSMO single-point
-    energy calculation (default: DF-wB97X-D3(0)/def2-TZVPP using bare 2008 wB97X
-    + Grimme D3(0), distinct from Lin et al. 2013 reparameterized wB97X-D3) and
-    returns full electronic/solvation/dispersion telemetry.
+    Executes a genuine PySCF or GPU4PySCF DF-DFT + PCM/ddCOSMO single-point energy
+    calculation (default: Method Matrix v4 DF-wB97M-V/def2-TZVPP with native nonlocal
+    VV10, ``mf.nlc = "vv10"``, and no Grimme D3/D4) and returns full
+    electronic/solvation/dispersion telemetry.
+
+    VV10 functionals (wb97m_v, wb97x_v) automatically enable nonlocal VV10; explicit
+    Grimme dispersion (e.g. ``r2scan`` + ``d4``, ``b3lypg`` + ``d3bj``) is attached only
+    to non-VV10 functionals. Guard G7 raises ``ValueError`` before any SCF work if a
+    VV10 functional is combined with Grimme dispersion.
     """
+    # Method Matrix v4 Guard G7: reject VV10 + Grimme dispersion double-counting
+    resolved_disp = resolve_dft_dispersion(xc, disp)
+    disp_norm = resolved_disp["disp"]
+    nlc = resolved_disp["nlc"]
+
     # Pre-DFT element-aware nuclear-clash guard (rejects collapsed MLFF geometries before SCF)
     clash_report = check_nuclear_clash(symbols, coords)
     if clash_report["has_clash"]:
@@ -1239,8 +1286,8 @@ def run_pyscf_single_point(
 
         disp_version = getattr(pdisp, "__version__", "installed")
     except ImportError:
-        if disp and disp.lower() not in {"none", ""}:
-            raise RuntimeError("pyscf-dispersion is required for D3 dispersion corrections.")
+        if disp_norm != "none":
+            raise RuntimeError("pyscf-dispersion is required for Grimme D3/D4 dispersion corrections.")
 
     gpu4pyscf_version = None
     engine_norm = engine.strip().lower()
@@ -1282,9 +1329,12 @@ def run_pyscf_single_point(
     mf.conv_tol = float(conv_tol)
     mf.max_cycle = int(max_cycle)
 
-    if disp and disp.lower() not in {"none", ""}:
-        # Attach explicit Grimme dispersion (e.g. d3zero -> D3(0)) to the base xc functional.
-        mf.disp = disp.lower()
+    if nlc:
+        # Native nonlocal VV10 correlation for wB97M-V / wB97X-V (no Grimme D3/D4, Guard G7).
+        mf.nlc = nlc
+    elif disp_norm != "none":
+        # Attach explicit Grimme dispersion (e.g. d4 -> r2SCAN-D4, d3bj -> B3LYP-D3BJ).
+        mf.disp = disp_norm
 
     if phase_mode == "pcm":
         mf = mf.PCM()
@@ -1329,8 +1379,9 @@ def run_pyscf_single_point(
         "e_scf_no_disp_ha": float(e_tot - e_disp),
         "basis": basis,
         "xc": xc,
-        "disp": disp.lower() if disp else "none",
-        "method_label": format_dft_method_label(xc, disp),
+        "disp": disp_norm,
+        "nlc": nlc or "none",
+        "method_label": format_dft_method_label(xc, disp_norm),
         "solvation_model": phase_mode,
         "solvent_name": eff_solvent,
         "eps": eff_eps,
@@ -1560,8 +1611,8 @@ def assemble_and_export_profile(
     # Write stationary_table.md
     n_pts = len(ordered_states)
     dft_method_label = format_dft_method_label(
-        str(metadata.get("xc", "wb97x")),
-        str(metadata.get("disp", "d3zero")),
+        str(metadata.get("xc") or DEFAULT_DFT_XC),
+        str(metadata.get("disp") or DEFAULT_DFT_DISP),
     )
     md_lines = [
         f"# {case_name} — {n_pts}-Stationary-Point Reaction Profile",

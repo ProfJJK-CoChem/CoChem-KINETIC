@@ -416,8 +416,9 @@ def test_elementary_3pt_end_to_end_analytical_pipeline_and_export(tmp_path: Path
             "ts_diagnostics": ts_diag,
             "temp_k": 298.15,
             "basis": "def2-SVP",
-            "xc": "wb97x",
-            "disp": "d3zero",
+            "xc": "wb97m_v",
+            "disp": "none",
+            "nlc": "vv10",
             "solvation_model": "pcm",
             "solvent_name": "acetonitrile",
             "eps": 35.688,
@@ -445,7 +446,9 @@ def test_elementary_3pt_end_to_end_analytical_pipeline_and_export(tmp_path: Path
     md_text = (tmp_path / "stationary_table.md").read_text(encoding="utf-8")
     assert "3-Stationary-Point Reaction Profile" in md_text
     assert "elementary_3pt" in md_text
-    assert "DF-wB97X-D3(0)/def2-SVP" in md_text
+    dft_level_line = next(line for line in md_text.splitlines() if line.startswith("- **DFT Level:**"))
+    assert "`DF-wB97M-V/def2-SVP`" in dft_level_line
+    assert "D3" not in dft_level_line and "D4" not in dft_level_line
 
     with open(tmp_path / "stationary_table.csv", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
