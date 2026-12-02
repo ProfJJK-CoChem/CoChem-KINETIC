@@ -41,6 +41,8 @@ from cochem_kinetic.chem312_specs import (
 from cochem_kinetic.rxn_profile import (
     ALL_CANDIDATE_STATES,
     DEFAULT_DFT_DISP,
+    DEFAULT_DFT_GRID_LEVEL,
+    DEFAULT_DFT_NLC_GRID_LEVEL,
     DEFAULT_DFT_XC,
     analyze_stationary_point_aimnet2,
     assemble_and_export_profile,
@@ -50,10 +52,13 @@ from cochem_kinetic.rxn_profile import (
     load_reaction_inputs,
     optimize_ts_aimnet2,
     relax_minimum_aimnet2,
+    resolve_dft_basis,
     resolve_dft_dispersion,
+    resolve_standard_state,
     resolve_state_xyz_path,
     run_cineb_aimnet2,
     run_pyscf_single_point,
+    validate_aimnet2_spin_model,
     verify_ts_irc_aimnet2,
 )
 
@@ -167,6 +172,9 @@ def _run_mlff_stage(
     )
 
     calc = build_aimnet2_calculator(charge=charge, multiplicity=mult, model=args.aimnet_model)
+    eff_solvent, _ = resolve_solvent_eps(args.solvent, args.eps)
+    raw_phase = "gas" if (args.solvation_model.lower() == "gas" or eff_solvent in {"gas", "vacuum"}) else args.solvation_model.lower()
+    phase_mode, standard_state = resolve_standard_state(getattr(args, "standard_state", "auto"), raw_phase)
     symbols = loaded["R"]["symbols"]
     work_xyz_dir = out_dir / "mlff_geometries"
     work_xyz_dir.mkdir(parents=True, exist_ok=True)
@@ -223,6 +231,8 @@ def _run_mlff_stage(
             calc=calc,
             rmsd_threshold_ang=0.25,
             fmax_threshold_ev_ang=0.02,
+            standard_state=standard_state,
+            phase_mode=phase_mode,
         )
         intermediate_discovery = {
             k: v for k, v in disc.items() if k not in {"coords", "hessian"}
@@ -342,6 +352,8 @@ def _run_mlff_stage(
             temp_k=args.temp_k,
             pressure_atm=pressure_atm,
             calc=calc,
+            standard_state=standard_state,
+            phase_mode=phase_mode,
         )
 
     ts_names = tuple(ts_name for ts_name, _, _ in ts_pairs)
@@ -451,6 +463,13 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
     dft_results: dict[str, Any] = {}
     cpu_benchmarks: dict[str, Any] = {}
     dft_disp = resolve_dft_dispersion(args.xc, args.disp)
+    basis_info = resolve_dft_basis(
+        args.basis,
+        charge=charge,
+        auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+        allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
+    )
+    eff_basis = str(basis_info["basis"])
 
     for st in active_states:
         syms = loaded[st]["symbols"]
@@ -467,10 +486,12 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
                 "error": msg,
                 "nuclear_clash": clash_report,
                 "e_tot_ha": None,
-                "basis": args.basis,
+                "basis": eff_basis,
                 "xc": args.xc,
                 "disp": dft_disp["disp"],
                 "nlc": dft_disp["nlc"] or "none",
+                "grid_level": int(args.grid_level),
+                "nlc_grid_level": int(args.nlc_grid_level) if dft_disp["nlc"] else None,
                 "wall_seconds": 0.0,
             }
             continue
@@ -487,7 +508,10 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
             solvation_model=args.solvation_model,
             engine=primary_engine,
             grid_level=args.grid_level,
+            nlc_grid_level=args.nlc_grid_level,
             gas_phase_ftmw_lock=args.gas_phase_ftmw_lock,
+            auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+            allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
         )
         if args.dft_engine == "both" and (args.benchmark_all_cpu or st == "R"):
             cpu_benchmarks[st] = run_pyscf_single_point(
@@ -503,7 +527,10 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
                 solvation_model=args.solvation_model,
                 engine="cpu",
                 grid_level=args.grid_level,
+                nlc_grid_level=args.nlc_grid_level,
                 gas_phase_ftmw_lock=args.gas_phase_ftmw_lock,
+                auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+                allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
             )
 
     payload = {
@@ -547,6 +574,18 @@ def _run_assemble_stage(
         "R -> TS -> P" if active_states == ELEMENTARY_STATIONARY_STATES else "R -> TS1 -> Int_tet -> TS2 -> P"
     )
     pressure_atm = _validated_pressure_atm(args, fallback=float(mlff_data.get("pressure_atm", 1.0)))
+    ref_dft_basis = (dft_data.get("dft_results", {}).get("R") or {}).get("basis")
+    if ref_dft_basis:
+        eff_basis = str(ref_dft_basis)
+    else:
+        eff_basis = str(
+            resolve_dft_basis(
+                args.basis,
+                charge=charge,
+                auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+                allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
+            )["basis"]
+        )
     metadata = {
         "case_name": case_name,
         "pathway_mode": mlff_data.get(
@@ -559,10 +598,13 @@ def _run_assemble_stage(
         "ts_diagnostics": mlff_data.get("ts_diagnostics"),
         "temp_k": args.temp_k,
         "pressure_atm": pressure_atm,
-        "basis": args.basis,
+        "standard_state": getattr(args, "standard_state", "auto"),
+        "basis": eff_basis,
         "xc": args.xc,
         "disp": dft_disp["disp"],
         "nlc": dft_disp["nlc"] or "none",
+        "grid_level": int(args.grid_level),
+        "nlc_grid_level": int(args.nlc_grid_level) if dft_disp["nlc"] else None,
         "solvation_model": args.solvation_model,
         "solvent_name": eff_solvent,
         "eps": eff_eps,
@@ -654,6 +696,17 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
     if args.expected_formula is None and spec is not None:
         args.expected_formula = spec["formula"]
 
+    # Fail-closed safety gates before creating output directory or running MLFF/DFT work
+    if args.stage in {"all", "mlff"}:
+        validate_aimnet2_spin_model(multiplicity=mult, model=args.aimnet_model)
+    if args.stage in {"all", "dft"}:
+        resolve_dft_basis(
+            args.basis,
+            charge=charge,
+            auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+            allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
+        )
+
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -712,12 +765,13 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
             "--solvent", str(args.solvent),
             "--temp-k", str(args.temp_k),
             "--pressure-atm", str(pressure_atm),
-            "--basis", str(args.basis),
+            "--standard-state", str(args.standard_state),
             "--xc", str(args.xc),
             "--disp", str(args.disp),
             "--solvation-model", str(args.solvation_model),
             "--dft-engine", str(args.dft_engine),
             "--grid-level", str(args.grid_level),
+            "--nlc-grid-level", str(args.nlc_grid_level),
             "--ts-method", str(args.ts_method),
             "--ts-max-steps", str(args.ts_max_steps),
             "--neb-images", str(args.neb_images),
@@ -725,6 +779,12 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
             "--pathway-mode", str(args.pathway_mode),
             "--case-name", case_name,
         ]
+        if args.basis is not None:
+            base_flags.extend(["--basis", str(args.basis)])
+        if args.auto_diffuse_anions:
+            base_flags.append("--auto-diffuse-anions")
+        if args.allow_non_diffuse_anion:
+            base_flags.append("--allow-non-diffuse-anion")
         if eq is not None:
             base_flags.extend(["--reaction-equation", eq])
         if args.eps is not None:
@@ -798,7 +858,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Ideal-gas reference pressure in atm for RRHO/qRRHO thermochemistry (must be > 0; default: 1.0).",
     )
-    p_rxn.add_argument("--basis", "--dft-basis", dest="basis", type=str, default="def2-tzvpp")
+    p_rxn.add_argument(
+        "--standard-state",
+        choices=["auto", "1M_solution", "1atm_gas"],
+        default="auto",
+        help="Thermochemistry standard state: 'auto' uses '1M_solution' (+1.894 kcal/mol at 298.15 K) for solvated runs and '1atm_gas' for gas phase.",
+    )
+    p_rxn.add_argument(
+        "--basis",
+        "--dft-basis",
+        dest="basis",
+        type=str,
+        default=None,
+        help="PySCF AO basis (defaults to 'def2-tzvppd' for charge < 0 anions and 'def2-tzvpp' for charge >= 0).",
+    )
+    p_rxn.add_argument(
+        "--auto-diffuse-anions",
+        action="store_true",
+        help="Automatically upgrade non-diffuse basis sets (e.g., def2-tzvpp -> def2-tzvppd) for anionic calculations (charge < 0) with provenance logging.",
+    )
+    p_rxn.add_argument(
+        "--allow-non-diffuse-anion",
+        action="store_true",
+        help="Explicitly override the anionic diffuse basis gate and run a non-diffuse basis with charge < 0.",
+    )
     p_rxn.add_argument(
         "--xc",
         type=str,
@@ -820,7 +903,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rxn.add_argument("--solvation-model", choices=["pcm", "ddcosmo", "gas"], default="pcm")
     p_rxn.add_argument("--dft-engine", choices=["cpu", "gpu", "both"], default="cpu")
-    p_rxn.add_argument("--grid-level", type=int, default=3)
+    p_rxn.add_argument("--grid-level", type=int, default=DEFAULT_DFT_GRID_LEVEL)
+    p_rxn.add_argument("--nlc-grid-level", type=int, default=DEFAULT_DFT_NLC_GRID_LEVEL)
     p_rxn.add_argument("--aimnet-model", type=str, default="aimnet2")
     p_rxn.add_argument("--pathway-mode", choices=["auto", "5pt", "3pt"], default="auto")
     p_rxn.add_argument("--ts-method", choices=["auto", "prfo", "sella"], default="auto")

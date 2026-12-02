@@ -31,6 +31,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -70,8 +71,16 @@ AVOGADRO: float = 6.02214076e23
 SPEED_OF_LIGHT_CM_S: float = 2.99792458e10
 R_KCAL_MOL_K: float = 1.98720425864083e-3
 R_J_MOL_K: float = 8.31446261815324
+R_L_ATM_MOL_K: float = R_J_MOL_K / 101.325
 CM1_TO_KCAL: float = (PLANCK_H * SPEED_OF_LIGHT_CM_S * AVOGADRO) / 4184.0
 CM1_TO_HARTREE: float = CM1_TO_KCAL / HARTREE_TO_KCAL
+
+VALID_STANDARD_STATES: frozenset[str] = frozenset({"1atm_gas", "1M_solution"})
+GEOMETRY_PHASE_CAVEAT: str = (
+    "gas-phase MLFF geometries + C-PCM SP teaching approximation; "
+    "publication kinetics require implicit-solvent TS/IRC re-optimization"
+)
+OPEN_SHELL_QUALIFIED_AIMNET_MODELS: frozenset[str] = frozenset({"aimnet2_nse", "aimnet2-nse"})
 
 # Eigenvalue conversion from eV / (amu * A^2) to (cm^-1)^2:
 # omega^2 (s^-2) = lambda * (eV->J) / (amu->kg * A^2->m^2)
@@ -333,6 +342,63 @@ def analyze_mode_bond_activity(
     return pairs[:top_k]
 
 
+def compute_standard_state_shift_kcal(
+    temp_k: float = 298.15,
+    pressure_atm: float = 1.0,
+    delta_n: float = 1.0,
+) -> float:
+    """
+    Computes the exact temperature-dependent 1 atm -> 1 M standard-state free-energy
+    shift in kcal/mol:
+
+        Delta G_ss = delta_n * R * T * ln(R_L_atm * T / P)
+
+    At T = 298.15 K and P = 1.0 atm, this equals +1.8944 kcal/mol per species
+    (delta_n = +1), or delta_n * 1.8944 kcal/mol for a reaction step with molecularity
+    change delta_n (e.g., delta_n = -1 for bimolecular association A + B -> TS).
+    """
+    if not math.isfinite(temp_k) or temp_k <= 0.0:
+        raise ValueError(f"temp_k must be a finite strictly positive float, got {temp_k!r}.")
+    if not math.isfinite(pressure_atm) or pressure_atm <= 0.0:
+        raise ValueError(f"pressure_atm must be a finite strictly positive float, got {pressure_atm!r}.")
+    if not math.isfinite(delta_n):
+        raise ValueError(f"delta_n must be finite, got {delta_n!r}.")
+    return float(delta_n * R_KCAL_MOL_K * temp_k * math.log((R_L_ATM_MOL_K * temp_k) / pressure_atm))
+
+
+def resolve_standard_state(
+    standard_state: str | None = None,
+    phase_mode: str = "gas",
+) -> tuple[str, str]:
+    """
+    Resolves `(phase_mode, standard_state)` where `standard_state` is strictly
+    `"1M_solution"` or `"1atm_gas"`.
+
+    When `standard_state` is None or `"auto"`, selects `"1M_solution"` whenever
+    `phase_mode != "gas"` and `"1atm_gas"` for gas-phase calculations.
+    """
+    eff_phase = str(phase_mode or "gas").strip().lower()
+    if eff_phase in {"vacuum", "gas"}:
+        eff_phase = "gas"
+
+    if standard_state is None or str(standard_state).strip().lower() in {"", "auto"}:
+        eff_ss = "1M_solution" if eff_phase != "gas" else "1atm_gas"
+        return eff_phase, eff_ss
+
+    raw_ss = str(standard_state).strip()
+    norm_map = {
+        "1m_solution": "1M_solution",
+        "1atm_gas": "1atm_gas",
+    }
+    eff_ss = norm_map.get(raw_ss.lower())
+    if eff_ss is None:
+        raise ValueError(
+            f"Unsupported standard_state '{standard_state}'. "
+            f"Expected one of {sorted(VALID_STANDARD_STATES)} (or 'auto'/None)."
+        )
+    return eff_phase, eff_ss
+
+
 def compute_rrho_thermochemistry(
     symbols: list[str],
     coords: np.ndarray,
@@ -343,11 +409,15 @@ def compute_rrho_thermochemistry(
     symmetry_number: int = 1,
     qrrho_cutoff_cm1: float = 100.0,
     imag_threshold_cm1: float = -15.0,
+    standard_state: str | None = None,
+    phase_mode: str = "gas",
 ) -> dict[str, Any]:
     """
     Computes full ideal-gas RRHO and Grimme (2012) qRRHO thermochemical corrections
     (ZPE, H_corr, S_RRHO, S_qRRHO, G_corr_RRHO, G_corr_qRRHO) from molecular geometry
-    and Eckart-projected harmonic frequencies.
+    and Eckart-projected harmonic frequencies, with explicit `1atm_gas` vs `1M_solution`
+    standard-state support (`+R * T * ln(R_L_atm * T / P)` = +1.8944 kcal/mol per
+    species at 298.15 K, 1 atm when `standard_state == "1M_solution"`).
 
     Only real positive vibrational frequencies (> 0, excluding imaginary modes) enter
     the vibrational partition function.
@@ -356,6 +426,12 @@ def compute_rrho_thermochemistry(
         raise ValueError(f"temp_k must be a finite strictly positive float, got {temp_k!r}.")
     if not math.isfinite(pressure_atm) or pressure_atm <= 0.0:
         raise ValueError(f"pressure_atm must be a finite strictly positive float, got {pressure_atm!r}.")
+
+    eff_phase, eff_standard_state = resolve_standard_state(standard_state, phase_mode)
+    ss_shift_1atm_to_1M_kcal = compute_standard_state_shift_kcal(
+        temp_k=temp_k, pressure_atm=pressure_atm, delta_n=1.0
+    )
+    applied_ss_shift_kcal = ss_shift_1atm_to_1M_kcal if eff_standard_state == "1M_solution" else 0.0
 
     masses = masses_from_symbols(symbols)
     total_mass_kg = float(np.sum(masses)) * AMU_TO_KG
@@ -444,12 +520,24 @@ def compute_rrho_thermochemistry(
     s_total_rrho_cal = s_trans_cal + s_rot_cal + s_elec_cal + s_vib_rrho_cal
     s_total_qrrho_cal = s_trans_cal + s_rot_cal + s_elec_cal + s_vib_qrrho_cal
 
-    g_corr_rrho_kcal = h_corr_kcal - temp_k * (s_total_rrho_cal / 1000.0)
-    g_corr_qrrho_kcal = h_corr_kcal - temp_k * (s_total_qrrho_cal / 1000.0)
+    g_corr_rrho_1atm_kcal = h_corr_kcal - temp_k * (s_total_rrho_cal / 1000.0)
+    g_corr_qrrho_1atm_kcal = h_corr_kcal - temp_k * (s_total_qrrho_cal / 1000.0)
+    g_corr_rrho_1M_kcal = g_corr_rrho_1atm_kcal + ss_shift_1atm_to_1M_kcal
+    g_corr_qrrho_1M_kcal = g_corr_qrrho_1atm_kcal + ss_shift_1atm_to_1M_kcal
+
+    g_corr_rrho_kcal = g_corr_rrho_1atm_kcal + applied_ss_shift_kcal
+    g_corr_qrrho_kcal = g_corr_qrrho_1atm_kcal + applied_ss_shift_kcal
+
+    geometry_phase_caveat = GEOMETRY_PHASE_CAVEAT if eff_phase != "gas" else None
 
     return {
         "temp_k": float(temp_k),
         "pressure_atm": float(pressure_atm),
+        "phase_mode": eff_phase,
+        "standard_state": eff_standard_state,
+        "standard_state_shift_1atm_to_1M_kcal_mol": float(ss_shift_1atm_to_1M_kcal),
+        "standard_state_shift_applied_kcal_mol": float(applied_ss_shift_kcal),
+        "geometry_phase_caveat": geometry_phase_caveat,
         "n_vib_modes": len(freqs_list),
         "n_imag": len(imag_freqs),
         "imag_freqs_cm1": [round(f, 2) for f in imag_freqs],
@@ -462,6 +550,14 @@ def compute_rrho_thermochemistry(
         "h_corr_ha": float(h_corr_kcal * KCAL_TO_HARTREE),
         "s_rrho_cal_mol_k": float(s_total_rrho_cal),
         "s_qrrho_cal_mol_k": float(s_total_qrrho_cal),
+        "g_corr_rrho_1atm_kcal": float(g_corr_rrho_1atm_kcal),
+        "g_corr_rrho_1atm_ha": float(g_corr_rrho_1atm_kcal * KCAL_TO_HARTREE),
+        "g_corr_qrrho_1atm_kcal": float(g_corr_qrrho_1atm_kcal),
+        "g_corr_qrrho_1atm_ha": float(g_corr_qrrho_1atm_kcal * KCAL_TO_HARTREE),
+        "g_corr_rrho_1M_kcal": float(g_corr_rrho_1M_kcal),
+        "g_corr_rrho_1M_ha": float(g_corr_rrho_1M_kcal * KCAL_TO_HARTREE),
+        "g_corr_qrrho_1M_kcal": float(g_corr_qrrho_1M_kcal),
+        "g_corr_qrrho_1M_ha": float(g_corr_qrrho_1M_kcal * KCAL_TO_HARTREE),
         "g_corr_rrho_kcal": float(g_corr_rrho_kcal),
         "g_corr_rrho_ha": float(g_corr_rrho_kcal * KCAL_TO_HARTREE),
         "g_corr_qrrho_kcal": float(g_corr_qrrho_kcal),
@@ -470,17 +566,112 @@ def compute_rrho_thermochemistry(
     }
 
 
+def assemble_barrier_thermochemistry(
+    delta_g_1atm_kcal_mol: float,
+    *,
+    delta_n: int = 0,
+    temp_k: float = 298.15,
+    pressure_atm: float = 1.0,
+    phase_mode: str = "pcm",
+    standard_state: str | None = None,
+) -> dict[str, Any]:
+    """
+    Assembles a reaction free-energy difference / activation barrier with explicit
+    1 atm gas-phase vs 1 M solution standard-state conversion:
+
+        delta_g_1M_kcal_mol = delta_g_1atm_kcal_mol + delta_n * R * T * ln(R_L_atm * T / P)
+
+    For unimolecular steps (`delta_n = 0`), the per-species standard-state shifts cancel.
+    For bimolecular association (`A + B -> TS`, `delta_n = -1`), the net shift is
+    `-1.8944 kcal/mol` at 298.15 K and 1 atm; for unimolecular dissociation
+    (`A -> B + C`, `delta_n = +1`), it is `+1.8944 kcal/mol`.
+    """
+    eff_phase, eff_standard_state = resolve_standard_state(standard_state, phase_mode)
+    per_mol_shift = compute_standard_state_shift_kcal(
+        temp_k=temp_k, pressure_atm=pressure_atm, delta_n=1.0
+    )
+    net_shift = float(delta_n) * per_mol_shift
+    dg_1atm = float(delta_g_1atm_kcal_mol)
+    dg_1M = float(dg_1atm + net_shift)
+    dg_active = dg_1M if eff_standard_state == "1M_solution" else dg_1atm
+    caveat = GEOMETRY_PHASE_CAVEAT if eff_phase != "gas" else None
+
+    return {
+        "phase_mode": eff_phase,
+        "standard_state": eff_standard_state,
+        "temp_k": float(temp_k),
+        "pressure_atm": float(pressure_atm),
+        "delta_n": int(delta_n),
+        "standard_state_shift_per_mol_kcal_mol": float(per_mol_shift),
+        "standard_state_shift_net_kcal_mol": float(net_shift),
+        "delta_g_1atm_kcal_mol": dg_1atm,
+        "delta_g_1M_kcal_mol": dg_1M,
+        "delta_g_active_kcal_mol": dg_active,
+        "geometry_phase_caveat": caveat,
+    }
+
+
 # =============================================================================
 # 2. Charge-Aware AIMNet2 Engine (Opt, 11-Image CI-NEB, P-RFO/Sella TS, Hessian)
 # =============================================================================
+
+
+def validate_aimnet2_spin_model(
+    multiplicity: int = 1,
+    model: str = "aimnet2",
+    *,
+    open_shell_qualified: bool = False,
+) -> str:
+    """
+    Open-shell AIMNet2 safety guard.
+
+    The standard `aimnet2` model is trained exclusively on closed-shell singlets
+    (`multiplicity == 1`). When `multiplicity > 1`, fails closed with `ValueError`
+    unless routed explicitly to `aimnet2_nse` (AIMNet2-NSE spin-polarized model)
+    or an explicitly open-shell-qualified model (`open_shell_qualified=True`).
+    """
+    mult = int(multiplicity)
+    if mult < 1:
+        raise ValueError(f"Spin multiplicity must be >= 1, got {multiplicity!r}.")
+    model_clean = str(model or "aimnet2").strip()
+    if not model_clean:
+        model_clean = "aimnet2"
+
+    if mult > 1 and not open_shell_qualified:
+        model_key = model_clean.lower().replace("-", "_")
+        stem_key = Path(model_clean).stem.lower().replace("-", "_")
+        is_qualified = (
+            model_key in {m.replace("-", "_") for m in OPEN_SHELL_QUALIFIED_AIMNET_MODELS}
+            or model_key.startswith("aimnet2_nse")
+            or stem_key.startswith("aimnet2_nse")
+        )
+        if not is_qualified:
+            raise ValueError(
+                f"Open-shell AIMNet2 safety guard: multiplicity={mult} (> 1) is forbidden on "
+                f"closed-shell singlet model '{model_clean}'. Route open-shell systems explicitly "
+                "to 'aimnet2_nse' (or pass open_shell_qualified=True for an explicitly "
+                "open-shell-qualified checkpoint)."
+            )
+    return model_clean
 
 
 def build_aimnet2_calculator(
     charge: int = 0,
     multiplicity: int = 1,
     model: str = "aimnet2",
+    *,
+    open_shell_qualified: bool = False,
 ) -> Any:
-    """Builds an official charge-aware AIMNet2ASE calculator (raises RuntimeError if unavailable)."""
+    """
+    Builds an official charge-aware AIMNet2ASE calculator (raises ValueError on
+    open-shell multiplicity > 1 with closed-shell `aimnet2`, and RuntimeError if
+    `aimnet` is unavailable).
+    """
+    eff_model = validate_aimnet2_spin_model(
+        multiplicity=multiplicity,
+        model=model,
+        open_shell_qualified=open_shell_qualified,
+    )
     try:
         from aimnet.calculators import AIMNet2ASE
     except ImportError as exc:
@@ -488,7 +679,7 @@ def build_aimnet2_calculator(
             "Charge-aware 'aimnet' package is not installed in this Python environment. "
             "Install aimnet>=0.2.0 or pass --aimnet-python pointing to the AIMNet2 venv."
         ) from exc
-    return AIMNet2ASE(model, charge=int(charge), mult=int(multiplicity))
+    return AIMNet2ASE(eff_model, charge=int(charge), mult=int(multiplicity))
 
 
 def _make_ase_atoms(symbols: list[str], coords: np.ndarray, charge: int, multiplicity: int, calc: Any) -> Any:
@@ -591,6 +782,8 @@ def discover_midpoint_intermediate_aimnet2(
     opt_fmax: float = 0.005,
     max_steps: int = 400,
     min_clash_dist_ang: float = 0.45,
+    standard_state: str | None = None,
+    phase_mode: str = "gas",
 ) -> dict[str, Any]:
     """
     Tests whether the midpoint between relaxed reactant R and product P relaxes
@@ -655,6 +848,8 @@ def discover_midpoint_intermediate_aimnet2(
                 temp_k=temp_k,
                 pressure_atm=pressure_atm,
                 calc=eff_calc,
+                standard_state=standard_state,
+                phase_mode=phase_mode,
             )
             n_imag = int(hess_res["thermo"]["n_imag"])
             qualifies = n_imag == 0
@@ -1052,6 +1247,8 @@ def analyze_stationary_point_aimnet2(
     calc: Any | None = None,
     delta_ang: float = 0.005,
     imag_threshold_cm1: float = -15.0,
+    standard_state: str | None = None,
+    phase_mode: str = "gas",
 ) -> dict[str, Any]:
     """Evaluates AIMNet2 energy, gradient, Eckart-projected Hessian, frequencies, mode analysis, and RRHO/qRRHO thermo."""
     eff_calc = build_aimnet2_calculator(charge, multiplicity) if calc is None else calc
@@ -1070,6 +1267,8 @@ def analyze_stationary_point_aimnet2(
         pressure_atm=pressure_atm,
         multiplicity=multiplicity,
         imag_threshold_cm1=imag_threshold_cm1,
+        standard_state=standard_state,
+        phase_mode=phase_mode,
     )
 
     imag_mode_cart: np.ndarray | None = None
@@ -1142,9 +1341,151 @@ def verify_ts_irc_aimnet2(
 # nonlocal VV10 correlation and NO Grimme D3/D4 dispersion.
 DEFAULT_DFT_XC = "wb97m_v"
 DEFAULT_DFT_DISP = "none"
+DEFAULT_DFT_BASIS = "def2-tzvpp"
+DEFAULT_ANION_DFT_BASIS = "def2-tzvppd"
+DEFAULT_DFT_GRID_LEVEL = 4
+DEFAULT_DFT_NLC_GRID_LEVEL = 2
 
 # Functionals whose Libxc definition carries nonlocal VV10 dispersion (mf.nlc = "vv10").
 VV10_FUNCTIONALS = frozenset({"wb97m_v", "wb97m-v", "wb97x_v", "wb97x-v"})
+
+# Canonical diffuse-basis upgrades for anionic calculations (verified supported in PySCF 2.14.0).
+DIFFUSE_BASIS_UPGRADE_MAP: dict[str, str] = {
+    "def2-svp": "def2-svpd",
+    "def2-tzvp": "def2-tzvpd",
+    "def2-tzvpp": "def2-tzvppd",
+    "def2-qzvp": "def2-qzvpd",
+    "def2-qzvpp": "def2-qzvppd",
+    "cc-pvdz": "aug-cc-pvdz",
+    "cc-pvtz": "aug-cc-pvtz",
+    "cc-pvqz": "aug-cc-pvqz",
+    "cc-pv5z": "aug-cc-pv5z",
+    "pc-1": "aug-pc-1",
+    "pc-2": "aug-pc-2",
+    "pc-3": "aug-pc-3",
+    "pcseg-1": "aug-pcseg-1",
+    "pcseg-2": "aug-pcseg-2",
+    "pcseg-3": "aug-pcseg-3",
+}
+
+_DEF2_DIFFUSE_RE = re.compile(r"^def2-(?:s|tz|qz)vpp?d$")
+
+
+def is_diffuse_basis(basis: str) -> bool:
+    """
+    Returns True if `basis` includes diffuse augmentation suitable for anions
+    (e.g., `def2-tzvppd`, `def2-tzvpd`, `def2-svpd`, `ma-def2-tzvpp`, `aug-cc-pvtz`,
+    `6-31+g*`, `6-311++g**`).
+    """
+    b = str(basis or "").strip().lower().replace("_", "-")
+    if not b:
+        return False
+    if "+" in b:
+        return True
+    if b.startswith(("aug-", "d-aug-", "t-aug-", "maug-", "ma-", "jul-cc-", "jun-cc-", "may-cc-", "apr-cc-")):
+        return True
+    if _DEF2_DIFFUSE_RE.match(b):
+        return True
+    if "diffuse" in b:
+        return True
+    return False
+
+
+def resolve_dft_basis(
+    basis: str | None,
+    charge: int = 0,
+    *,
+    auto_diffuse_anions: bool = False,
+    allow_non_diffuse_anion: bool = False,
+) -> dict[str, Any]:
+    """
+    Anionic diffuse basis gate for PySCF DFT single-point calculations.
+
+    - When `basis` is None / empty: defaults to `def2-tzvppd` for anions (`charge < 0`)
+      and `def2-tzvpp` for neutral/cationic systems (`charge >= 0`).
+    - When `charge < 0` and caller passes a non-diffuse basis (e.g., `def2-tzvpp` or
+      `def2-tzvp`):
+        * If `auto_diffuse_anions=True`, automatically upgrades to the matching diffuse
+          basis (e.g., `def2-tzvpp` -> `def2-tzvppd`, `def2-tzvp` -> `def2-tzvpd`) with
+          an explicit provenance log and metadata record.
+        * Else if `allow_non_diffuse_anion=True`, permits the non-diffuse basis with an
+          explicit warning and override provenance flag.
+        * Otherwise fails closed with `ValueError`.
+    """
+    q = int(charge)
+    raw = str(basis).strip() if basis is not None else ""
+    if not raw:
+        if q < 0:
+            note = (
+                f"Defaulted anionic calculation (charge={q}) to diffuse basis "
+                f"'{DEFAULT_ANION_DFT_BASIS}'."
+            )
+            logger.info(note)
+            return {
+                "basis": DEFAULT_ANION_DFT_BASIS,
+                "basis_requested": None,
+                "basis_is_diffuse": True,
+                "basis_auto_upgraded": False,
+                "non_diffuse_anion_override": False,
+                "basis_provenance_note": note,
+            }
+        return {
+            "basis": DEFAULT_DFT_BASIS,
+            "basis_requested": None,
+            "basis_is_diffuse": False,
+            "basis_auto_upgraded": False,
+            "non_diffuse_anion_override": False,
+            "basis_provenance_note": None,
+        }
+
+    diffuse = is_diffuse_basis(raw)
+    if q < 0 and not diffuse:
+        if auto_diffuse_anions:
+            norm_key = raw.lower().replace("_", "-")
+            upgraded = DIFFUSE_BASIS_UPGRADE_MAP.get(norm_key, DEFAULT_ANION_DFT_BASIS)
+            note = (
+                f"Anionic diffuse basis auto-upgrade: charge={q} < 0 upgraded requested "
+                f"non-diffuse basis '{raw}' -> '{upgraded}'."
+            )
+            logger.warning(note)
+            return {
+                "basis": upgraded,
+                "basis_requested": raw,
+                "basis_is_diffuse": True,
+                "basis_auto_upgraded": True,
+                "non_diffuse_anion_override": False,
+                "basis_provenance_note": note,
+            }
+        if allow_non_diffuse_anion:
+            note = (
+                f"Explicit override allow_non_diffuse_anion=True: running non-diffuse basis "
+                f"'{raw}' for anionic species (charge={q})."
+            )
+            logger.warning(note)
+            return {
+                "basis": raw,
+                "basis_requested": raw,
+                "basis_is_diffuse": False,
+                "basis_auto_upgraded": False,
+                "non_diffuse_anion_override": True,
+                "basis_provenance_note": note,
+            }
+        raise ValueError(
+            f"Anionic diffuse basis gate: charge={q} < 0 requires a diffuse-augmented basis "
+            f"(e.g., '{DEFAULT_ANION_DFT_BASIS}', 'ma-def2-tzvpp', or 'aug-cc-pvtz'), "
+            f"but non-diffuse basis '{raw}' was requested. Pass a diffuse basis, set "
+            "auto_diffuse_anions=True to auto-upgrade with provenance, or pass "
+            "allow_non_diffuse_anion=True to explicitly override."
+        )
+
+    return {
+        "basis": raw,
+        "basis_requested": raw,
+        "basis_is_diffuse": diffuse,
+        "basis_auto_upgraded": False,
+        "non_diffuse_anion_override": False,
+        "basis_provenance_note": None,
+    }
 
 
 def resolve_dft_dispersion(xc: str | None, disp: str | None) -> dict[str, str]:
@@ -1221,7 +1562,7 @@ def run_pyscf_single_point(
     coords: np.ndarray,
     charge: int = 0,
     multiplicity: int = 1,
-    basis: str = "def2-tzvpp",
+    basis: str | None = None,
     # Method Matrix v4: wB97M-V with native nonlocal VV10 (mf.nlc = "vv10"), no Grimme D3/D4.
     xc: str = DEFAULT_DFT_XC,
     disp: str | None = DEFAULT_DFT_DISP,
@@ -1229,26 +1570,46 @@ def run_pyscf_single_point(
     eps: float | None = None,
     solvation_model: str = "pcm",
     engine: str = "cpu",
-    grid_level: int = 3,
+    grid_level: int = DEFAULT_DFT_GRID_LEVEL,
+    nlc_grid_level: int = DEFAULT_DFT_NLC_GRID_LEVEL,
     conv_tol: float = 1e-9,
     max_cycle: int = 150,
     gas_phase_ftmw_lock: bool = False,
+    auto_diffuse_anions: bool = False,
+    allow_non_diffuse_anion: bool = False,
 ) -> dict[str, Any]:
     """
     Executes a genuine PySCF or GPU4PySCF DF-DFT + PCM/ddCOSMO single-point energy
-    calculation (default: Method Matrix v4 DF-wB97M-V/def2-TZVPP with native nonlocal
-    VV10, ``mf.nlc = "vv10"``, and no Grimme D3/D4) and returns full
-    electronic/solvation/dispersion telemetry.
+    calculation (default: Method Matrix v4 DF-wB97M-V/def2-TZVPP for neutral/cationic
+    and DF-wB97M-V/def2-TZVPPD for anionic systems, with native nonlocal VV10,
+    ``mf.nlc = "vv10"``, ``mf.grids.level = 4``, ``mf.nlcgrids.level = 2``, and no
+    Grimme D3/D4) and returns full electronic/solvation/dispersion/grid/basis telemetry.
 
-    VV10 functionals (wb97m_v, wb97x_v) automatically enable nonlocal VV10; explicit
-    Grimme dispersion (e.g. ``r2scan`` + ``d4``, ``b3lypg`` + ``d3bj``) is attached only
-    to non-VV10 functionals. Guard G7 raises ``ValueError`` before any SCF work if a
-    VV10 functional is combined with Grimme dispersion.
+    Guards enforced before any SCF work:
+      - Guard G7: VV10 functionals combined with Grimme D3/D4 raise ``ValueError``.
+      - Anionic diffuse basis gate: ``charge < 0`` requires a diffuse-augmented basis
+        (auto-upgraded if ``auto_diffuse_anions=True``, otherwise fails closed unless
+        ``allow_non_diffuse_anion=True``).
+      - Pre-DFT element-aware nuclear-clash guard.
     """
     # Method Matrix v4 Guard G7: reject VV10 + Grimme dispersion double-counting
     resolved_disp = resolve_dft_dispersion(xc, disp)
     disp_norm = resolved_disp["disp"]
     nlc = resolved_disp["nlc"]
+
+    # Anionic diffuse basis gate (fail-closed for charge < 0 with non-diffuse basis)
+    basis_info = resolve_dft_basis(
+        basis=basis,
+        charge=int(charge),
+        auto_diffuse_anions=auto_diffuse_anions,
+        allow_non_diffuse_anion=allow_non_diffuse_anion,
+    )
+    eff_basis = str(basis_info["basis"])
+
+    if int(grid_level) < 0:
+        raise ValueError(f"grid_level must be >= 0, got {grid_level!r}.")
+    if int(nlc_grid_level) < 0:
+        raise ValueError(f"nlc_grid_level must be >= 0, got {nlc_grid_level!r}.")
 
     # Pre-DFT element-aware nuclear-clash guard (rejects collapsed MLFF geometries before SCF)
     clash_report = check_nuclear_clash(symbols, coords)
@@ -1306,7 +1667,7 @@ def run_pyscf_single_point(
     atom_spec = [[sym, [float(xyz[0]), float(xyz[1]), float(xyz[2])]] for sym, xyz in zip(symbols, coords)]
     mol = gto.Mole()
     mol.atom = atom_spec
-    mol.basis = basis
+    mol.basis = eff_basis
     mol.charge = int(charge)
     mol.spin = int(multiplicity) - 1
     mol.verbose = 0
@@ -1329,9 +1690,12 @@ def run_pyscf_single_point(
     mf.conv_tol = float(conv_tol)
     mf.max_cycle = int(max_cycle)
 
+    eff_nlc_grid_level: int | None = None
     if nlc:
         # Native nonlocal VV10 correlation for wB97M-V / wB97X-V (no Grimme D3/D4, Guard G7).
         mf.nlc = nlc
+        mf.nlcgrids.level = int(nlc_grid_level)
+        eff_nlc_grid_level = int(nlc_grid_level)
     elif disp_norm != "none":
         # Attach explicit Grimme dispersion (e.g. d4 -> r2SCAN-D4, d3bj -> B3LYP-D3BJ).
         mf.disp = disp_norm
@@ -1377,7 +1741,12 @@ def run_pyscf_single_point(
         "e_solvent_ha": e_solv,
         "e_dispersion_ha": e_disp,
         "e_scf_no_disp_ha": float(e_tot - e_disp),
-        "basis": basis,
+        "basis": eff_basis,
+        "basis_requested": basis_info["basis_requested"],
+        "basis_is_diffuse": bool(basis_info["basis_is_diffuse"]),
+        "basis_auto_upgraded": bool(basis_info["basis_auto_upgraded"]),
+        "non_diffuse_anion_override": bool(basis_info["non_diffuse_anion_override"]),
+        "basis_provenance_note": basis_info["basis_provenance_note"],
         "xc": xc,
         "disp": disp_norm,
         "nlc": nlc or "none",
@@ -1386,6 +1755,7 @@ def run_pyscf_single_point(
         "solvent_name": eff_solvent,
         "eps": eff_eps,
         "grid_level": int(grid_level),
+        "nlc_grid_level": eff_nlc_grid_level,
         "n_ao": int(mol.nao_nr()),
         "n_electrons": int(mol.nelectron),
         "charge": int(charge),
@@ -1517,17 +1887,57 @@ def assemble_and_export_profile(
                 ts_comment,
             )
 
-    # Reference state R
+    # Reference state R & phase / standard-state resolution
     ref = states_data.get("R", {})
     ref_dft = ref.get("dft", {})
     ref_thermo = ref.get("hessian", {}).get("thermo", {})
+    eff_temp_k = float(metadata.get("temp_k", ref_thermo.get("temp_k", 298.15)))
+    eff_pressure_atm = float(metadata.get("pressure_atm", ref_thermo.get("pressure_atm", 1.0)))
+
+    solv_model_meta = str(
+        metadata.get("solvation_model") or ref_dft.get("solvation_model") or "pcm"
+    ).strip().lower()
+    solv_name_meta = str(
+        metadata.get("solvent_name") or ref_dft.get("solvent_name") or "acetonitrile"
+    ).strip().lower()
+    raw_phase_mode = (
+        "gas" if (solv_model_meta == "gas" or solv_name_meta in {"gas", "vacuum"}) else solv_model_meta
+    )
+    phase_mode, standard_state = resolve_standard_state(
+        metadata.get("standard_state"), raw_phase_mode
+    )
+    ss_shift_1mol_kcal = compute_standard_state_shift_kcal(
+        temp_k=eff_temp_k, pressure_atm=eff_pressure_atm, delta_n=1.0
+    )
+    ss_shift_1mol_ha = ss_shift_1mol_kcal * KCAL_TO_HARTREE
+    geometry_phase_caveat = GEOMETRY_PHASE_CAVEAT if phase_mode != "gas" else None
+
+    state_molecularity_map = metadata.get("state_molecularity") or {}
+
+    def _state_n_molecules(st_name: str, st_entry: dict[str, Any]) -> int:
+        raw_n = st_entry.get("n_molecules", state_molecularity_map.get(st_name, 1))
+        return max(int(raw_n), 1)
+
+    n_mol_ref = _state_n_molecules("R", ref)
     ref_converged = bool(ref_dft.get("converged", False)) and ("R" not in unphysical_geometries)
     ref_e_ha = float(ref_dft["e_tot_ha"]) if ref_converged else float("nan")
     ref_h_ha = (ref_e_ha + float(ref_thermo["h_corr_ha"])) if (ref_converged and "h_corr_ha" in ref_thermo) else float("nan")
-    ref_g_rrho_ha = (ref_e_ha + float(ref_thermo["g_corr_rrho_ha"])) if (ref_converged and "g_corr_rrho_ha" in ref_thermo) else float("nan")
-    ref_g_qrrho_ha = (ref_e_ha + float(ref_thermo["g_corr_qrrho_ha"])) if (ref_converged and "g_corr_qrrho_ha" in ref_thermo) else float("nan")
+
+    ref_g_rrho_1atm_corr_ha = (
+        float(ref_thermo["g_corr_rrho_1atm_ha"])
+        if "g_corr_rrho_1atm_ha" in ref_thermo
+        else (float(ref_thermo["g_corr_rrho_ha"]) if "g_corr_rrho_ha" in ref_thermo else float("nan"))
+    )
+    ref_g_qrrho_1atm_corr_ha = (
+        float(ref_thermo["g_corr_qrrho_1atm_ha"])
+        if "g_corr_qrrho_1atm_ha" in ref_thermo
+        else (float(ref_thermo["g_corr_qrrho_ha"]) if "g_corr_qrrho_ha" in ref_thermo else float("nan"))
+    )
+    ref_g_rrho_1atm_ha = (ref_e_ha + ref_g_rrho_1atm_corr_ha) if (ref_converged and math.isfinite(ref_g_rrho_1atm_corr_ha)) else float("nan")
+    ref_g_qrrho_1atm_ha = (ref_e_ha + ref_g_qrrho_1atm_corr_ha) if (ref_converged and math.isfinite(ref_g_qrrho_1atm_corr_ha)) else float("nan")
 
     rows: list[dict[str, Any]] = []
+    barriers_summary: dict[str, dict[str, Any]] = {}
     for st in ordered_states:
         entry = states_data[st]
         dft = entry.get("dft", {})
@@ -1535,21 +1945,43 @@ def assemble_and_export_profile(
         thermo = hess.get("thermo", {})
         has_live_clash = st in unphysical_geometries
         conv = bool(dft.get("converged", False)) and (not has_live_clash)
+        n_mol_st = _state_n_molecules(st, entry)
+        delta_n = n_mol_st - n_mol_ref
 
         e_ha = float(dft["e_tot_ha"]) if conv else float("nan")
         zpe_ha = float(thermo["zpe_ha"]) if "zpe_ha" in thermo else float("nan")
         h_corr_ha = float(thermo["h_corr_ha"]) if "h_corr_ha" in thermo else float("nan")
-        g_rrho_corr_ha = float(thermo["g_corr_rrho_ha"]) if "g_corr_rrho_ha" in thermo else float("nan")
-        g_qrrho_corr_ha = float(thermo["g_corr_qrrho_ha"]) if "g_corr_qrrho_ha" in thermo else float("nan")
+        g_rrho_1atm_corr_ha = (
+            float(thermo["g_corr_rrho_1atm_ha"])
+            if "g_corr_rrho_1atm_ha" in thermo
+            else (float(thermo["g_corr_rrho_ha"]) if "g_corr_rrho_ha" in thermo else float("nan"))
+        )
+        g_qrrho_1atm_corr_ha = (
+            float(thermo["g_corr_qrrho_1atm_ha"])
+            if "g_corr_qrrho_1atm_ha" in thermo
+            else (float(thermo["g_corr_qrrho_ha"]) if "g_corr_qrrho_ha" in thermo else float("nan"))
+        )
 
         h_tot_ha = e_ha + h_corr_ha if (conv and math.isfinite(h_corr_ha)) else float("nan")
-        g_rrho_ha = e_ha + g_rrho_corr_ha if (conv and math.isfinite(g_rrho_corr_ha)) else float("nan")
-        g_qrrho_ha = e_ha + g_qrrho_corr_ha if (conv and math.isfinite(g_qrrho_corr_ha)) else float("nan")
+        g_rrho_1atm_ha = e_ha + g_rrho_1atm_corr_ha if (conv and math.isfinite(g_rrho_1atm_corr_ha)) else float("nan")
+        g_qrrho_1atm_ha = e_ha + g_qrrho_1atm_corr_ha if (conv and math.isfinite(g_qrrho_1atm_corr_ha)) else float("nan")
+        g_rrho_1M_ha = g_rrho_1atm_ha + (n_mol_st * ss_shift_1mol_ha) if math.isfinite(g_rrho_1atm_ha) else float("nan")
+        g_qrrho_1M_ha = g_qrrho_1atm_ha + (n_mol_st * ss_shift_1mol_ha) if math.isfinite(g_qrrho_1atm_ha) else float("nan")
+
+        g_rrho_ha = g_rrho_1M_ha if standard_state == "1M_solution" else g_rrho_1atm_ha
+        g_qrrho_ha = g_qrrho_1M_ha if standard_state == "1M_solution" else g_qrrho_1atm_ha
 
         de_kcal = (e_ha - ref_e_ha) * HARTREE_TO_KCAL if (conv and ref_converged) else float("nan")
         dh_kcal = (h_tot_ha - ref_h_ha) * HARTREE_TO_KCAL if (math.isfinite(h_tot_ha) and math.isfinite(ref_h_ha)) else float("nan")
-        dg_rrho_kcal = (g_rrho_ha - ref_g_rrho_ha) * HARTREE_TO_KCAL if (math.isfinite(g_rrho_ha) and math.isfinite(ref_g_rrho_ha)) else float("nan")
-        dg_qrrho_kcal = (g_qrrho_ha - ref_g_qrrho_ha) * HARTREE_TO_KCAL if (math.isfinite(g_qrrho_ha) and math.isfinite(ref_g_qrrho_ha)) else float("nan")
+        dg_rrho_1atm_kcal = (g_rrho_1atm_ha - ref_g_rrho_1atm_ha) * HARTREE_TO_KCAL if (math.isfinite(g_rrho_1atm_ha) and math.isfinite(ref_g_rrho_1atm_ha)) else float("nan")
+        dg_qrrho_1atm_kcal = (g_qrrho_1atm_ha - ref_g_qrrho_1atm_ha) * HARTREE_TO_KCAL if (math.isfinite(g_qrrho_1atm_ha) and math.isfinite(ref_g_qrrho_1atm_ha)) else float("nan")
+
+        net_ss_shift_kcal = float(delta_n) * ss_shift_1mol_kcal
+        dg_rrho_1M_kcal = (dg_rrho_1atm_kcal + net_ss_shift_kcal) if math.isfinite(dg_rrho_1atm_kcal) else float("nan")
+        dg_qrrho_1M_kcal = (dg_qrrho_1atm_kcal + net_ss_shift_kcal) if math.isfinite(dg_qrrho_1atm_kcal) else float("nan")
+
+        dg_rrho_kcal = dg_rrho_1M_kcal if standard_state == "1M_solution" else dg_rrho_1atm_kcal
+        dg_qrrho_kcal = dg_qrrho_1M_kcal if standard_state == "1M_solution" else dg_qrrho_1atm_kcal
 
         imag_freqs = thermo.get("imag_freqs_cm1", [])
         n_imag = int(thermo.get("n_imag", -1)) if thermo else -1
@@ -1583,6 +2015,8 @@ def assemble_and_export_profile(
                 "n_atoms": stoich_report["n_atoms"],
                 "charge": stoich_report["charge"],
                 "multiplicity": stoich_report["multiplicity"],
+                "n_molecules": n_mol_st,
+                "delta_n": delta_n,
                 "n_imag": n_imag,
                 "imag_freq_cm1": imag_str,
                 "forming_breaking_co": top_co,
@@ -1595,10 +2029,27 @@ def assemble_and_export_profile(
                 "delta_h_kcal": f"{dh_kcal:.4f}" if math.isfinite(dh_kcal) else "NaN",
                 "delta_g_rrho_kcal": f"{dg_rrho_kcal:.4f}" if math.isfinite(dg_rrho_kcal) else "NaN",
                 "delta_g_qrrho_kcal": f"{dg_qrrho_kcal:.4f}" if math.isfinite(dg_qrrho_kcal) else "NaN",
+                "delta_g_1atm_kcal_mol": f"{dg_qrrho_1atm_kcal:.4f}" if math.isfinite(dg_qrrho_1atm_kcal) else "NaN",
+                "delta_g_1M_kcal_mol": f"{dg_qrrho_1M_kcal:.4f}" if math.isfinite(dg_qrrho_1M_kcal) else "NaN",
+                "delta_g_rrho_1atm_kcal_mol": f"{dg_rrho_1atm_kcal:.4f}" if math.isfinite(dg_rrho_1atm_kcal) else "NaN",
+                "delta_g_rrho_1M_kcal_mol": f"{dg_rrho_1M_kcal:.4f}" if math.isfinite(dg_rrho_1M_kcal) else "NaN",
+                "standard_state": standard_state,
                 "dft_wall_s": dft.get("wall_seconds", "NaN"),
                 "dft_engine": dft.get("engine", "PENDING"),
             }
         )
+        if st.startswith("TS"):
+            barriers_summary[st] = {
+                "status": row_status,
+                "delta_n": delta_n,
+                "standard_state": standard_state,
+                "standard_state_shift_net_kcal_mol": float(net_ss_shift_kcal),
+                "delta_g_1atm_kcal_mol": float(dg_qrrho_1atm_kcal) if math.isfinite(dg_qrrho_1atm_kcal) else None,
+                "delta_g_1M_kcal_mol": float(dg_qrrho_1M_kcal) if math.isfinite(dg_qrrho_1M_kcal) else None,
+                "delta_g_rrho_1atm_kcal_mol": float(dg_rrho_1atm_kcal) if math.isfinite(dg_rrho_1atm_kcal) else None,
+                "delta_g_rrho_1M_kcal_mol": float(dg_rrho_1M_kcal) if math.isfinite(dg_rrho_1M_kcal) else None,
+                "geometry_phase_caveat": geometry_phase_caveat,
+            }
 
     # Write stationary_table.csv
     csv_path = out / "stationary_table.csv"
@@ -1614,22 +2065,33 @@ def assemble_and_export_profile(
         str(metadata.get("xc") or DEFAULT_DFT_XC),
         str(metadata.get("disp") or DEFAULT_DFT_DISP),
     )
+    default_display_basis = (
+        DEFAULT_ANION_DFT_BASIS if int(stoich_report.get("charge", 0)) < 0 else DEFAULT_DFT_BASIS
+    )
+    display_basis = metadata.get("basis") or default_display_basis
     md_lines = [
         f"# {case_name} — {n_pts}-Stationary-Point Reaction Profile",
         "",
         f"- **Reaction:** `{reaction_equation}`",
         f"- **Pathway Mode:** `{pathway_mode}` (`{input_mode}`)",
         f"- **Formula / Charge / Spin:** `{stoich_report['formula']}` ({stoich_report['n_atoms']} atoms, Q = {stoich_report['charge']}, M = {stoich_report['multiplicity']})",
-        f"- **DFT Level:** `{dft_method_label}/{metadata.get('basis', 'def2-tzvpp')}` + `{metadata.get('solvation_model', 'pcm').upper()}({metadata.get('solvent_name', 'acetonitrile')}, eps={metadata.get('eps', 'N/A')})`",
-        f"- **Thermochemistry Temperature / Pressure:** `{metadata.get('temp_k', 298.15)} K`, `{metadata.get('pressure_atm', 1.0)} atm` (AIMNet2 Hessian + RRHO / Grimme qRRHO)",
-        "",
-        "| State | Status | N_imag | Imag Freq (cm^-1) | Key Active Bond | E_DFT (Ha) | dE (kcal/mol) | dH (kcal/mol) | dG_RRHO (kcal/mol) | dG_qRRHO (kcal/mol) | DFT Time (s) |",
-        "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"- **DFT Level:** `{dft_method_label}/{display_basis}` + `{metadata.get('solvation_model', 'pcm').upper()}({metadata.get('solvent_name', 'acetonitrile')}, eps={metadata.get('eps', 'N/A')})`",
+        f"- **Thermochemistry Temperature / Pressure / Standard State:** `{eff_temp_k} K`, `{eff_pressure_atm} atm`, `{standard_state}` (1 atm -> 1 M shift = `{ss_shift_1mol_kcal:+.4f} kcal/mol` per species; AIMNet2 Hessian + RRHO / Grimme qRRHO)",
     ]
+    if geometry_phase_caveat is not None:
+        md_lines.append(f"- **Geometry/Phase Caveat:** {geometry_phase_caveat}")
+    md_lines.extend(
+        [
+            "",
+            "| State | Status | N_imag | Imag Freq (cm^-1) | Key Active Bond | E_DFT (Ha) | dE (kcal/mol) | dH (kcal/mol) | dG_RRHO (kcal/mol) | dG_qRRHO (kcal/mol) | dG_1atm (kcal/mol) | dG_1M (kcal/mol) | DFT Time (s) |",
+            "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for r in rows:
         md_lines.append(
             f"| {r['state']} | {r['status']} | {r['n_imag']} | {r['imag_freq_cm1']} | {r['forming_breaking_co'] or '-'} | "
-            f"{r['e_dft_ha']} | {r['delta_e_kcal']} | {r['delta_h_kcal']} | {r['delta_g_rrho_kcal']} | {r['delta_g_qrrho_kcal']} | {r['dft_wall_s']} |"
+            f"{r['e_dft_ha']} | {r['delta_e_kcal']} | {r['delta_h_kcal']} | {r['delta_g_rrho_kcal']} | {r['delta_g_qrrho_kcal']} | "
+            f"{r['delta_g_1atm_kcal_mol']} | {r['delta_g_1M_kcal_mol']} | {r['dft_wall_s']} |"
         )
 
     if irc_reports:
@@ -1713,11 +2175,12 @@ def assemble_and_export_profile(
     else:
         ts_n_imag_value = ts_n_imag_by_state
 
-    eff_pressure_atm = float(
-        metadata.get("pressure_atm", ref_thermo.get("pressure_atm", 1.0))
-    )
     metadata_out = dict(metadata)
+    metadata_out.setdefault("temp_k", eff_temp_k)
     metadata_out.setdefault("pressure_atm", eff_pressure_atm)
+    metadata_out.setdefault("phase_mode", phase_mode)
+    metadata_out.setdefault("standard_state", standard_state)
+    metadata_out.setdefault("geometry_phase_caveat", geometry_phase_caveat)
 
     ts_all_first_order = bool(
         ts_states
@@ -1732,11 +2195,16 @@ def assemble_and_export_profile(
         "pathway_mode": pathway_mode,
         "input_mode": input_mode,
         "pressure_atm": eff_pressure_atm,
+        "phase_mode": phase_mode,
+        "standard_state": standard_state,
+        "standard_state_shift_1atm_to_1M_kcal_mol": float(ss_shift_1mol_kcal),
+        "geometry_phase_caveat": geometry_phase_caveat,
         "stationary_points": ordered_states,
         "ts_n_imaginary_modes": ts_n_imag_value,
         "ts_n_imaginary_modes_by_state": ts_n_imag_by_state,
         "ts_all_first_order": ts_all_first_order,
         "primary_ts_state": primary_ts_state,
+        "barriers": barriers_summary,
         "metadata": metadata_out,
         "stoichiometry": stoich_report,
         "stationary_table": rows,
