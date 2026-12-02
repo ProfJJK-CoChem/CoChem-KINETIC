@@ -51,7 +51,12 @@ from cochem_kinetic.chem312_specs import (
     write_xyz,
 )
 from cochem_kinetic.math.thermodynamics import grimes_qrrho_entropy
-from kinetic_core.irc_tracer import IRCTracerEngine, heavy_atom_rmsd, kabsch_rmsd
+from kinetic_core.irc_tracer import (
+    IRCTracerEngine,
+    build_connectivity_graph,
+    heavy_atom_rmsd,
+    kabsch_rmsd,
+)
 from kinetic_core.thermo import apply_implicit_solvation_correction
 
 logger = logging.getLogger("CoChem_KINETIC_RxnProfile")
@@ -616,6 +621,107 @@ def assemble_barrier_thermochemistry(
 # =============================================================================
 
 
+def count_covalent_fragments(
+    symbols: list[str],
+    coords: np.ndarray,
+    covalent_scale: float = 1.25,
+) -> int:
+    """
+    Counts the number of covalently connected molecular fragments (connected components)
+    from covalent radii adjacency (`kinetic_core.irc_tracer.build_connectivity_graph`).
+
+    Returns an integer >= 1 (e.g., 2 for separated bimolecular reactants A + B in a
+    supermolecule XYZ, 1 for a single covalently bonded adduct or molecule).
+    """
+    n_atoms = len(symbols)
+    if n_atoms == 0:
+        return 1
+    edges = build_connectivity_graph(
+        symbols, np.asarray(coords, dtype=np.float64), covalent_scale=covalent_scale
+    )
+    adj: list[list[int]] = [[] for _ in range(n_atoms)]
+    for i, j in edges:
+        adj[i].append(j)
+        adj[j].append(i)
+
+    visited = [False] * n_atoms
+    n_components = 0
+    for start in range(n_atoms):
+        if visited[start]:
+            continue
+        n_components += 1
+        stack = [start]
+        visited[start] = True
+        while stack:
+            node = stack.pop()
+            for nbr in adj[node]:
+                if not visited[nbr]:
+                    visited[nbr] = True
+                    stack.append(nbr)
+    return max(n_components, 1)
+
+
+def infer_state_molecularity(
+    states_geometries: dict[str, dict[str, Any]],
+    *,
+    explicit_molecularity: dict[str, int] | None = None,
+    reactant_molecularity: int | None = None,
+    product_molecularity: int | None = None,
+    covalent_scale: float = 1.25,
+) -> dict[str, int]:
+    """
+    Resolves per-state molecularity (`n_molecules >= 1`) for reaction-profile
+    `1 atm -> 1 M` standard-state assembly.
+
+    Precedence:
+      1. Explicit per-state overrides in `explicit_molecularity` (e.g. `--state-molecularity`).
+      2. Explicit `reactant_molecularity` (for `'R'`) and `product_molecularity` (for `'P'`).
+      3. Per-state `'n_molecules'` already attached to `states_geometries[st]`.
+      4. Automatic inference: transition states (`TS*`) default to `1` (single Eyring
+         activated complex); minima (`R`, `P`, `Int_tet`, etc.) use covalent bond-graph
+         connected components (`count_covalent_fragments`).
+    """
+    resolved: dict[str, int] = {}
+    for st, entry in states_geometries.items():
+        if "n_molecules" in entry and entry["n_molecules"] is not None:
+            val = int(entry["n_molecules"])
+            if val < 1:
+                raise ValueError(f"State '{st}' n_molecules must be >= 1, got {val!r}.")
+            resolved[st] = val
+        elif st.upper().startswith("TS"):
+            # An Eyring transition state is a single activated complex unless explicitly overridden.
+            resolved[st] = 1
+        elif "symbols" in entry and "coords" in entry:
+            resolved[st] = count_covalent_fragments(
+                entry["symbols"], entry["coords"], covalent_scale=covalent_scale
+            )
+        else:
+            resolved[st] = 1
+
+    if reactant_molecularity is not None:
+        r_mol = int(reactant_molecularity)
+        if r_mol < 1:
+            raise ValueError(f"reactant_molecularity must be >= 1, got {reactant_molecularity!r}.")
+        resolved["R"] = r_mol
+
+    if product_molecularity is not None:
+        p_mol = int(product_molecularity)
+        if p_mol < 1:
+            raise ValueError(f"product_molecularity must be >= 1, got {product_molecularity!r}.")
+        resolved["P"] = p_mol
+
+    if explicit_molecularity:
+        for st_name, raw_val in explicit_molecularity.items():
+            val = int(raw_val)
+            if val < 1:
+                raise ValueError(
+                    f"Explicit molecularity for state '{st_name}' must be >= 1, got {raw_val!r}."
+                )
+            resolved[str(st_name)] = val
+
+    return resolved
+
+
 def validate_aimnet2_spin_model(
     multiplicity: int = 1,
     model: str = "aimnet2",
@@ -627,8 +733,10 @@ def validate_aimnet2_spin_model(
 
     The standard `aimnet2` model is trained exclusively on closed-shell singlets
     (`multiplicity == 1`). When `multiplicity > 1`, fails closed with `ValueError`
-    unless routed explicitly to `aimnet2_nse` (AIMNet2-NSE spin-polarized model)
-    or an explicitly open-shell-qualified model (`open_shell_qualified=True`).
+    unless routed explicitly to the exact canonical built-in `'aimnet2_nse'` /
+    `'aimnet2-nse'` model name, or an explicitly qualified local checkpoint
+    (`open_shell_qualified=True`). Arbitrary local file paths sharing an
+    `aimnet2_nse` prefix are never implicitly trusted.
     """
     mult = int(multiplicity)
     if mult < 1:
@@ -638,19 +746,13 @@ def validate_aimnet2_spin_model(
         model_clean = "aimnet2"
 
     if mult > 1 and not open_shell_qualified:
-        model_key = model_clean.lower().replace("-", "_")
-        stem_key = Path(model_clean).stem.lower().replace("-", "_")
-        is_qualified = (
-            model_key in {m.replace("-", "_") for m in OPEN_SHELL_QUALIFIED_AIMNET_MODELS}
-            or model_key.startswith("aimnet2_nse")
-            or stem_key.startswith("aimnet2_nse")
-        )
+        is_qualified = model_clean.lower() in OPEN_SHELL_QUALIFIED_AIMNET_MODELS
         if not is_qualified:
             raise ValueError(
                 f"Open-shell AIMNet2 safety guard: multiplicity={mult} (> 1) is forbidden on "
-                f"closed-shell singlet model '{model_clean}'. Route open-shell systems explicitly "
-                "to 'aimnet2_nse' (or pass open_shell_qualified=True for an explicitly "
-                "open-shell-qualified checkpoint)."
+                f"model '{model_clean}'. Route open-shell systems explicitly to canonical "
+                "'aimnet2_nse' / 'aimnet2-nse' (or pass open_shell_qualified=True for an "
+                "explicitly open-shell-qualified local checkpoint)."
             )
     return model_clean
 
@@ -1912,10 +2014,15 @@ def assemble_and_export_profile(
     ss_shift_1mol_ha = ss_shift_1mol_kcal * KCAL_TO_HARTREE
     geometry_phase_caveat = GEOMETRY_PHASE_CAVEAT if phase_mode != "gas" else None
 
-    state_molecularity_map = metadata.get("state_molecularity") or {}
+    resolved_molecularity = infer_state_molecularity(
+        states_data,
+        explicit_molecularity=metadata.get("state_molecularity"),
+    )
 
     def _state_n_molecules(st_name: str, st_entry: dict[str, Any]) -> int:
-        raw_n = st_entry.get("n_molecules", state_molecularity_map.get(st_name, 1))
+        if st_name in resolved_molecularity:
+            return resolved_molecularity[st_name]
+        raw_n = st_entry.get("n_molecules", 1)
         return max(int(raw_n), 1)
 
     n_mol_ref = _state_n_molecules("R", ref)
@@ -2181,6 +2288,7 @@ def assemble_and_export_profile(
     metadata_out.setdefault("phase_mode", phase_mode)
     metadata_out.setdefault("standard_state", standard_state)
     metadata_out.setdefault("geometry_phase_caveat", geometry_phase_caveat)
+    metadata_out["state_molecularity"] = dict(resolved_molecularity)
 
     ts_all_first_order = bool(
         ts_states
@@ -2198,6 +2306,7 @@ def assemble_and_export_profile(
         "phase_mode": phase_mode,
         "standard_state": standard_state,
         "standard_state_shift_1atm_to_1M_kcal_mol": float(ss_shift_1mol_kcal),
+        "state_molecularity": dict(resolved_molecularity),
         "geometry_phase_caveat": geometry_phase_caveat,
         "stationary_points": ordered_states,
         "ts_n_imaginary_modes": ts_n_imag_value,

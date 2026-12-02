@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from cochem_kinetic.chem312_specs import write_xyz
 from cochem_kinetic.cli import build_parser, main as cli_main
 from cochem_kinetic.rxn_profile import (
     DEFAULT_ANION_DFT_BASIS,
@@ -34,6 +35,8 @@ from cochem_kinetic.rxn_profile import (
     build_aimnet2_calculator,
     compute_rrho_thermochemistry,
     compute_standard_state_shift_kcal,
+    count_covalent_fragments,
+    infer_state_molecularity,
     is_diffuse_basis,
     resolve_dft_basis,
     run_pyscf_single_point,
@@ -247,9 +250,20 @@ def test_real_pyscf_anionic_auto_diffuse_upgrade_with_provenance() -> None:
 
 
 @pytest.mark.parametrize("mult", [2, 3, 4])
-@pytest.mark.parametrize("model", ["aimnet2", "aimnet2_wb97m", "aimnet2_b973c"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "aimnet2",
+        "aimnet2_wb97m",
+        "aimnet2_b973c",
+        "aimnet2_nse_custom.jpt",
+        "/tmp/aimnet2_nse.pt",
+        "C:/models/aimnet2_nse_unverified.pt",
+        "aimnet2_nse_v2",
+    ],
+)
 def test_open_shell_aimnet2_safety_guard_refuses_closed_shell_model(mult: int, model: str) -> None:
-    """Standard closed-shell aimnet2 must fail closed for multiplicity > 1."""
+    """Standard closed-shell aimnet2 and arbitrary aimnet2_nse*-prefixed local paths fail closed for mult > 1."""
     with pytest.raises(ValueError, match="Open-shell AIMNet2 safety guard"):
         validate_aimnet2_spin_model(multiplicity=mult, model=model)
     with pytest.raises(ValueError, match="Open-shell AIMNet2 safety guard"):
@@ -263,16 +277,17 @@ def test_open_shell_aimnet2_safety_guard_allows_nse_and_singlet() -> None:
     assert (
         validate_aimnet2_spin_model(
             multiplicity=2,
-            model="custom_open_shell.jpt",
+            model="/tmp/aimnet2_nse_verified.jpt",
             open_shell_qualified=True,
         )
-        == "custom_open_shell.jpt"
+        == "/tmp/aimnet2_nse_verified.jpt"
     )
     with pytest.raises(ValueError, match="Spin multiplicity must be >= 1"):
         validate_aimnet2_spin_model(multiplicity=0, model="aimnet2")
 
 
-def test_cli_mlff_stage_refuses_open_shell_standard_aimnet2(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_model", ["aimnet2", "/tmp/aimnet2_nse.pt"])
+def test_cli_mlff_stage_refuses_open_shell_standard_aimnet2(tmp_path: Path, bad_model: str) -> None:
     out_dir = tmp_path / "open_shell_refused"
     with pytest.raises(ValueError, match="Open-shell AIMNet2 safety guard"):
         cli_main(
@@ -287,7 +302,7 @@ def test_cli_mlff_stage_refuses_open_shell_standard_aimnet2(tmp_path: Path) -> N
                 "--multiplicity",
                 "2",
                 "--aimnet-model",
-                "aimnet2",
+                bad_model,
                 "--stage",
                 "mlff",
             ]
@@ -460,3 +475,196 @@ def test_barrier_and_profile_assembly_1atm_vs_1M_bimolecular_and_caveat(tmp_path
     assert "1M_solution" in md_text
     assert GEOMETRY_PHASE_CAVEAT in md_text
     assert "`DF-wB97M-V/def2-tzvppd`" in md_text
+
+
+def test_cli_end_to_end_bimolecular_standard_state_auto_fragment_and_explicit_flags(
+    tmp_path: Path,
+) -> None:
+    """Real zero-mock CLI-path test verifying bimolecular -1.894328 kcal/mol flows end-to-end through cli.py."""
+    expected_shift = compute_standard_state_shift_kcal(298.15, 1.0, delta_n=1.0)
+
+    # Bimolecular reactant R: separated OH- + H2CO (5 atoms, 2 covalent connected components)
+    syms = ["C", "O", "H", "H", "O", "H"]
+    # Separated R: H2CO near origin + OH- shifted 5.0 A along +x
+    r_separated = np.array(
+        [
+            [0.000, 0.000, 0.000],   # C
+            [0.000, 1.210, 0.000],   # O (carbonyl)
+            [-0.940, -0.580, 0.000], # H
+            [0.940, -0.580, 0.000],  # H
+            [5.000, 0.000, 0.000],   # O (hydroxide, separated by 5 A)
+            [5.964, 0.000, 0.000],   # H (hydroxide)
+        ],
+        dtype=np.float64,
+    )
+    # TS: forming C...O bond at 2.05 A (beyond 1.25*(0.76+0.66)=1.775 A covalent cutoff, yet TS must be 1 activated complex!)
+    ts_coords = np.array(
+        [
+            [0.000, 0.000, 0.000],
+            [0.000, 1.240, 0.000],
+            [-0.940, -0.580, 0.150],
+            [0.940, -0.580, 0.150],
+            [0.000, -0.350, 2.020],
+            [0.000, -1.300, 2.200],
+        ],
+        dtype=np.float64,
+    )
+    # Product adduct P: tetrahedral gem-diolate HOCH2O- (1 covalent connected component)
+    p_adduct = np.array(
+        [
+            [0.000, 0.000, 0.000],
+            [0.000, 1.360, -0.450],
+            [-0.900, -0.550, -0.350],
+            [0.900, -0.550, -0.350],
+            [0.000, -0.150, 1.430],
+            [0.000, -1.080, 1.680],
+        ],
+        dtype=np.float64,
+    )
+
+    # Verify covalent fragment counter directly
+    assert count_covalent_fragments(syms, r_separated) == 2
+    assert count_covalent_fragments(syms, p_adduct) == 1
+    inferred = infer_state_molecularity(
+        {
+            "R": {"symbols": syms, "coords": r_separated},
+            "TS": {"symbols": syms, "coords": ts_coords},
+            "P": {"symbols": syms, "coords": p_adduct},
+        }
+    )
+    assert inferred == {"R": 2, "TS": 1, "P": 1}
+
+    freqs_min = np.array([250.0, 520.0, 980.0, 1150.0, 1280.0, 1450.0, 1680.0, 2900.0, 2980.0, 3650.0], dtype=np.float64)
+    freqs_ts = np.array([-320.0, 480.0, 920.0, 1120.0, 1250.0, 1420.0, 1620.0, 2910.0, 2990.0, 3640.0], dtype=np.float64)
+
+    thermo_r = compute_rrho_thermochemistry(syms, r_separated, freqs_min, temp_k=298.15, pressure_atm=1.0, phase_mode="pcm")
+    thermo_ts = compute_rrho_thermochemistry(syms, ts_coords, freqs_ts, temp_k=298.15, pressure_atm=1.0, phase_mode="pcm")
+    thermo_p = compute_rrho_thermochemistry(syms, p_adduct, freqs_min, temp_k=298.15, pressure_atm=1.0, phase_mode="pcm")
+
+    def _stage_cli_dir(run_dir: Path, r_geom: np.ndarray) -> Path:
+        geom_dir = run_dir / "mlff_geometries"
+        write_xyz(geom_dir / "R.xyz", syms, r_geom, "R")
+        write_xyz(geom_dir / "TS.xyz", syms, ts_coords, "TS")
+        write_xyz(geom_dir / "P.xyz", syms, p_adduct, "P")
+        mlff_payload = {
+            "case_name": "bimol_cli_test",
+            "reaction_equation": "H2CO + OH- -> TS -> HOCH2O-",
+            "pathway_mode": "elementary_3pt",
+            "input_mode": "2pt_elementary",
+            "stationary_points": ["R", "TS", "P"],
+            "charge": -1,
+            "multiplicity": 1,
+            "temp_k": 298.15,
+            "pressure_atm": 1.0,
+            "stoichiometry": {
+                "valid": True,
+                "n_atoms": 6,
+                "charge": -1,
+                "multiplicity": 1,
+                "formula": "CH3O2-",
+            },
+            "hessians": {
+                "R": {"aimnet2_energy_ha": -190.10, "thermo": thermo_r},
+                "TS": {"aimnet2_energy_ha": -190.08, "thermo": thermo_ts},
+                "P": {"aimnet2_energy_ha": -190.12, "thermo": thermo_p},
+            },
+            "irc": {"TS": {"connected_strict": True}},
+        }
+        dft_payload = {
+            "dft_engine": "cpu",
+            "stationary_points": ["R", "TS", "P"],
+            "dft_results": {
+                "R": {"converged": True, "e_tot_ha": -190.2000, "basis": "def2-tzvppd", "wall_seconds": 1.0, "engine": "cpu"},
+                "TS": {"converged": True, "e_tot_ha": -190.1750, "basis": "def2-tzvppd", "wall_seconds": 1.0, "engine": "cpu"},
+                "P": {"converged": True, "e_tot_ha": -190.2200, "basis": "def2-tzvppd", "wall_seconds": 1.0, "engine": "cpu"},
+            },
+            "cpu_benchmarks": {},
+        }
+        (run_dir / "mlff_stage.json").write_text(json.dumps(mlff_payload, indent=2) + "\n", encoding="utf-8")
+        (run_dir / "dft_stage.json").write_text(json.dumps(dft_payload, indent=2) + "\n", encoding="utf-8")
+        return geom_dir
+
+    # Mode A: Zero molecularity flags -> CLI infers R=2 (covalent fragments), TS=1, P=1 automatically!
+    auto_dir = tmp_path / "cli_bimol_auto"
+    auto_geom = _stage_cli_dir(auto_dir, r_separated)
+    rc_auto = cli_main(
+        [
+            "rxn-profile",
+            "--input-dir", str(auto_geom),
+            "--output-dir", str(auto_dir),
+            "--charge", "-1",
+            "--multiplicity", "1",
+            "--solvation-model", "pcm",
+            "--solvent", "acetonitrile",
+            "--stage", "assemble",
+        ]
+    )
+    assert rc_auto == 0
+    res_auto = json.loads((auto_dir / "results.json").read_text(encoding="utf-8"))
+    assert res_auto["state_molecularity"] == {"R": 2, "TS": 1, "P": 1}
+    assert res_auto["standard_state"] == "1M_solution"
+    assert res_auto["geometry_phase_caveat"] == GEOMETRY_PHASE_CAVEAT
+    assert res_auto["barriers"]["TS"]["delta_n"] == -1
+    assert (
+        res_auto["barriers"]["TS"]["delta_g_1M_kcal_mol"]
+        - res_auto["barriers"]["TS"]["delta_g_1atm_kcal_mol"]
+    ) == pytest.approx(-expected_shift, rel=1e-12)
+    with open(auto_dir / "stationary_table.csv", encoding="utf-8") as fh:
+        csv_auto = {row["state"]: row for row in csv.DictReader(fh)}
+    assert int(csv_auto["R"]["n_molecules"]) == 2
+    assert int(csv_auto["TS"]["n_molecules"]) == 1
+    assert int(csv_auto["TS"]["delta_n"]) == -1
+    assert (
+        float(csv_auto["TS"]["delta_g_1M_kcal_mol"]) - float(csv_auto["TS"]["delta_g_1atm_kcal_mol"])
+    ) == pytest.approx(-expected_shift, abs=1e-3)
+
+    # Mode B: Explicit --reactant-molecularity 2 and --state-molecularity overrides on a bonded geometry
+    explicit_dir = tmp_path / "cli_bimol_explicit"
+    explicit_geom = _stage_cli_dir(explicit_dir, p_adduct)  # single connected component, overridden via CLI flag
+    rc_exp = cli_main(
+        [
+            "rxn-profile",
+            "--input-dir", str(explicit_geom),
+            "--output-dir", str(explicit_dir),
+            "--charge", "-1",
+            "--multiplicity", "1",
+            "--solvation-model", "pcm",
+            "--solvent", "acetonitrile",
+            "--reactant-molecularity", "2",
+            "--product-molecularity", "1",
+            "--stage", "assemble",
+        ]
+    )
+    assert rc_exp == 0
+    res_exp = json.loads((explicit_dir / "results.json").read_text(encoding="utf-8"))
+    assert res_exp["state_molecularity"] == {"R": 2, "TS": 1, "P": 1}
+    assert res_exp["barriers"]["TS"]["delta_n"] == -1
+    assert (
+        res_exp["barriers"]["TS"]["delta_g_1M_kcal_mol"]
+        - res_exp["barriers"]["TS"]["delta_g_1atm_kcal_mol"]
+    ) == pytest.approx(-expected_shift, rel=1e-12)
+
+    # Mode C: Explicit --state-molecularity JSON & key=value syntax
+    json_dir = tmp_path / "cli_bimol_json"
+    json_geom = _stage_cli_dir(json_dir, p_adduct)
+    rc_json = cli_main(
+        [
+            "rxn-profile",
+            "--input-dir", str(json_geom),
+            "--output-dir", str(json_dir),
+            "--charge", "-1",
+            "--multiplicity", "1",
+            "--solvation-model", "pcm",
+            "--solvent", "acetonitrile",
+            "--state-molecularity", '{"R": 2, "TS": 1, "P": 2}',
+            "--stage", "assemble",
+        ]
+    )
+    assert rc_json == 0
+    res_json = json.loads((json_dir / "results.json").read_text(encoding="utf-8"))
+    assert res_json["state_molecularity"] == {"R": 2, "TS": 1, "P": 2}
+    assert res_json["barriers"]["TS"]["delta_n"] == -1
+    assert (
+        res_json["barriers"]["TS"]["delta_g_1M_kcal_mol"]
+        - res_json["barriers"]["TS"]["delta_g_1atm_kcal_mol"]
+    ) == pytest.approx(-expected_shift, rel=1e-12)

@@ -49,6 +49,7 @@ from cochem_kinetic.rxn_profile import (
     build_aimnet2_calculator,
     detect_input_mode,
     discover_midpoint_intermediate_aimnet2,
+    infer_state_molecularity,
     load_reaction_inputs,
     optimize_ts_aimnet2,
     relax_minimum_aimnet2,
@@ -74,6 +75,58 @@ def _positive_float(value: str) -> float:
     if not math.isfinite(parsed) or parsed <= 0.0:
         raise argparse.ArgumentTypeError(f"Value must be finite and > 0, got {value!r}.")
     return parsed
+
+
+def _positive_int(value: str) -> int:
+    """Argparse type enforcing a strictly positive integer (>= 1)."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {value!r}.") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"Value must be >= 1, got {value!r}.")
+    return parsed
+
+
+def _parse_state_molecularity_arg(raw: str | None) -> dict[str, int]:
+    """
+    Parses `--state-molecularity` accepting either a JSON object
+    (e.g. `'{"R": 2, "TS": 1, "P": 1}'`) or comma-separated `STATE=N` pairs
+    (e.g. `'R=2,TS=1,P=1'`). Fails closed on invalid syntax or molecularity < 1.
+    """
+    if raw is None or not str(raw).strip():
+        return {}
+    text = str(raw).strip()
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid --state-molecularity JSON: {text!r} ({exc}).") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"--state-molecularity JSON must be an object, got {type(obj).__name__}.")
+        parsed: dict[str, int] = {}
+        for k, v in obj.items():
+            iv = int(v)
+            if iv < 1:
+                raise ValueError(f"--state-molecularity value for '{k}' must be >= 1, got {v!r}.")
+            parsed[str(k).strip()] = iv
+        return parsed
+
+    parsed_pairs: dict[str, int] = {}
+    for token in text.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid --state-molecularity token {item!r}. Expected 'STATE=N' or JSON object."
+            )
+        k_str, v_str = item.split("=", 1)
+        iv = int(v_str.strip())
+        if iv < 1:
+            raise ValueError(f"--state-molecularity value for '{k_str.strip()}' must be >= 1, got {iv!r}.")
+        parsed_pairs[k_str.strip()] = iv
+    return parsed_pairs
 
 
 def _validated_pressure_atm(args: argparse.Namespace, fallback: float = 1.0) -> float:
@@ -171,7 +224,12 @@ def _run_mlff_stage(
         require_same_atom_order=True,
     )
 
-    calc = build_aimnet2_calculator(charge=charge, multiplicity=mult, model=args.aimnet_model)
+    calc = build_aimnet2_calculator(
+        charge=charge,
+        multiplicity=mult,
+        model=args.aimnet_model,
+        open_shell_qualified=bool(getattr(args, "open_shell_aimnet", False)),
+    )
     eff_solvent, _ = resolve_solvent_eps(args.solvent, args.eps)
     raw_phase = "gas" if (args.solvation_model.lower() == "gas" or eff_solvent in {"gas", "vacuum"}) else args.solvation_model.lower()
     phase_mode, standard_state = resolve_standard_state(getattr(args, "standard_state", "auto"), raw_phase)
@@ -420,12 +478,21 @@ def _run_mlff_stage(
     if irc_frames_combined:
         write_multi_xyz(out_dir / "irc_path.xyz", symbols, irc_frames_combined, irc_comments_combined)
 
+    explicit_mol = _parse_state_molecularity_arg(getattr(args, "state_molecularity", None))
+    state_molecularity = infer_state_molecularity(
+        final_states_check,
+        explicit_molecularity=explicit_mol or None,
+        reactant_molecularity=getattr(args, "reactant_molecularity", None),
+        product_molecularity=getattr(args, "product_molecularity", None),
+    )
+
     mlff_stage_payload: dict[str, Any] = {
         "case_name": case_name,
         "reaction_equation": eff_eq,
         "pathway_mode": pathway_mode,
         "input_mode": input_mode,
         "stationary_points": list(active_states),
+        "state_molecularity": state_molecularity,
         "charge": charge,
         "multiplicity": mult,
         "temp_k": args.temp_k,
@@ -558,11 +625,26 @@ def _run_assemble_stage(
     active_states = tuple(str(s) for s in mlff_data.get("stationary_points", STATIONARY_STATES))
     loaded = load_reaction_inputs(geom_dir, required_states=active_states, candidate_states=active_states)
 
+    explicit_mol_cli = _parse_state_molecularity_arg(getattr(args, "state_molecularity", None))
+    merged_explicit_mol: dict[str, int] = {}
+    if isinstance(mlff_data.get("state_molecularity"), dict):
+        for k, v in mlff_data["state_molecularity"].items():
+            merged_explicit_mol[str(k)] = int(v)
+    merged_explicit_mol.update(explicit_mol_cli)
+
+    resolved_molecularity = infer_state_molecularity(
+        loaded,
+        explicit_molecularity=merged_explicit_mol or None,
+        reactant_molecularity=getattr(args, "reactant_molecularity", None),
+        product_molecularity=getattr(args, "product_molecularity", None),
+    )
+
     states_data: dict[str, Any] = {}
     for st in active_states:
         states_data[st] = {
             "symbols": loaded[st]["symbols"],
             "coords": loaded[st]["coords"],
+            "n_molecules": resolved_molecularity[st],
             "hessian": mlff_data["hessians"][st],
             "dft": dft_data["dft_results"][st],
             "dft_cpu_benchmark": dft_data.get("cpu_benchmarks", {}).get(st),
@@ -599,6 +681,7 @@ def _run_assemble_stage(
         "temp_k": args.temp_k,
         "pressure_atm": pressure_atm,
         "standard_state": getattr(args, "standard_state", "auto"),
+        "state_molecularity": resolved_molecularity,
         "basis": eff_basis,
         "xc": args.xc,
         "disp": dft_disp["disp"],
@@ -698,7 +781,11 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
 
     # Fail-closed safety gates before creating output directory or running MLFF/DFT work
     if args.stage in {"all", "mlff"}:
-        validate_aimnet2_spin_model(multiplicity=mult, model=args.aimnet_model)
+        validate_aimnet2_spin_model(
+            multiplicity=mult,
+            model=args.aimnet_model,
+            open_shell_qualified=bool(getattr(args, "open_shell_aimnet", False)),
+        )
     if args.stage in {"all", "dft"}:
         resolve_dft_basis(
             args.basis,
@@ -706,6 +793,8 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
             auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
             allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
         )
+    if getattr(args, "state_molecularity", None) is not None:
+        _parse_state_molecularity_arg(args.state_molecularity)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -785,6 +874,14 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
             base_flags.append("--auto-diffuse-anions")
         if args.allow_non_diffuse_anion:
             base_flags.append("--allow-non-diffuse-anion")
+        if getattr(args, "open_shell_aimnet", False):
+            base_flags.append("--open-shell-aimnet")
+        if getattr(args, "reactant_molecularity", None) is not None:
+            base_flags.extend(["--reactant-molecularity", str(args.reactant_molecularity)])
+        if getattr(args, "product_molecularity", None) is not None:
+            base_flags.extend(["--product-molecularity", str(args.product_molecularity)])
+        if getattr(args, "state_molecularity", None):
+            base_flags.extend(["--state-molecularity", str(args.state_molecularity)])
         if eq is not None:
             base_flags.extend(["--reaction-equation", eq])
         if args.eps is not None:
@@ -865,6 +962,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Thermochemistry standard state: 'auto' uses '1M_solution' (+1.894 kcal/mol at 298.15 K) for solvated runs and '1atm_gas' for gas phase.",
     )
     p_rxn.add_argument(
+        "--reactant-molecularity",
+        type=_positive_int,
+        default=None,
+        help="Explicit reactant molecularity (n_molecules for R; defaults to covalent-graph fragment count).",
+    )
+    p_rxn.add_argument(
+        "--product-molecularity",
+        type=_positive_int,
+        default=None,
+        help="Explicit product molecularity (n_molecules for P; defaults to covalent-graph fragment count).",
+    )
+    p_rxn.add_argument(
+        "--state-molecularity",
+        type=str,
+        default=None,
+        help="Explicit per-state molecularity map as JSON ('{\"R\": 2, \"TS\": 1, \"P\": 1}') or 'R=2,TS=1,P=1'.",
+    )
+    p_rxn.add_argument(
         "--basis",
         "--dft-basis",
         dest="basis",
@@ -906,6 +1021,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rxn.add_argument("--grid-level", type=int, default=DEFAULT_DFT_GRID_LEVEL)
     p_rxn.add_argument("--nlc-grid-level", type=int, default=DEFAULT_DFT_NLC_GRID_LEVEL)
     p_rxn.add_argument("--aimnet-model", type=str, default="aimnet2")
+    p_rxn.add_argument(
+        "--open-shell-aimnet",
+        action="store_true",
+        help="Explicitly declare that a custom local AIMNet2 checkpoint is open-shell qualified for multiplicity > 1.",
+    )
     p_rxn.add_argument("--pathway-mode", choices=["auto", "5pt", "3pt"], default="auto")
     p_rxn.add_argument("--ts-method", choices=["auto", "prfo", "sella"], default="auto")
     p_rxn.add_argument("--ts-max-steps", type=int, default=60)
