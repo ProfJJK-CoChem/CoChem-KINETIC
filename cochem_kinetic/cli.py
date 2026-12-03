@@ -5,7 +5,8 @@ Registered via [project.scripts] in pyproject.toml.
 
 Subcommands:
   - rxn-profile     : Run or stage a 5-stationary-point charge-aware reaction profile
-                      (AIMNet2 CI-NEB + P-RFO/Sella TS + Hessian + IRC + PySCF DF-wB97X-D3(0)/def2-TZVPP + PCM).
+                      (AIMNet2 CI-NEB + P-RFO/Sella TS + Hessian + IRC + PySCF Method Matrix v4
+                      DF-wB97M-V/def2-TZVPP [native VV10, no Grimme D3/D4] + PCM).
   - validate-stoich : Strictly validate atom, element, charge, spin, and clash balance across XYZs.
   - list-specs      : List built-in CHEM 312 Spring 2027 balanced reaction specifications.
 """
@@ -28,6 +29,7 @@ import numpy as np
 from cochem_kinetic.chem312_specs import (
     ELEMENTARY_STATIONARY_STATES,
     STATIONARY_STATES,
+    check_nuclear_clash,
     get_builtin_spec,
     list_builtin_specs,
     read_xyz,
@@ -38,17 +40,26 @@ from cochem_kinetic.chem312_specs import (
 )
 from cochem_kinetic.rxn_profile import (
     ALL_CANDIDATE_STATES,
+    DEFAULT_DFT_DISP,
+    DEFAULT_DFT_GRID_LEVEL,
+    DEFAULT_DFT_NLC_GRID_LEVEL,
+    DEFAULT_DFT_XC,
     analyze_stationary_point_aimnet2,
     assemble_and_export_profile,
     build_aimnet2_calculator,
     detect_input_mode,
     discover_midpoint_intermediate_aimnet2,
+    infer_state_molecularity,
     load_reaction_inputs,
     optimize_ts_aimnet2,
     relax_minimum_aimnet2,
+    resolve_dft_basis,
+    resolve_dft_dispersion,
+    resolve_standard_state,
     resolve_state_xyz_path,
     run_cineb_aimnet2,
     run_pyscf_single_point,
+    validate_aimnet2_spin_model,
     verify_ts_irc_aimnet2,
 )
 
@@ -64,6 +75,58 @@ def _positive_float(value: str) -> float:
     if not math.isfinite(parsed) or parsed <= 0.0:
         raise argparse.ArgumentTypeError(f"Value must be finite and > 0, got {value!r}.")
     return parsed
+
+
+def _positive_int(value: str) -> int:
+    """Argparse type enforcing a strictly positive integer (>= 1)."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {value!r}.") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"Value must be >= 1, got {value!r}.")
+    return parsed
+
+
+def _parse_state_molecularity_arg(raw: str | None) -> dict[str, int]:
+    """
+    Parses `--state-molecularity` accepting either a JSON object
+    (e.g. `'{"R": 2, "TS": 1, "P": 1}'`) or comma-separated `STATE=N` pairs
+    (e.g. `'R=2,TS=1,P=1'`). Fails closed on invalid syntax or molecularity < 1.
+    """
+    if raw is None or not str(raw).strip():
+        return {}
+    text = str(raw).strip()
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid --state-molecularity JSON: {text!r} ({exc}).") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"--state-molecularity JSON must be an object, got {type(obj).__name__}.")
+        parsed: dict[str, int] = {}
+        for k, v in obj.items():
+            iv = int(v)
+            if iv < 1:
+                raise ValueError(f"--state-molecularity value for '{k}' must be >= 1, got {v!r}.")
+            parsed[str(k).strip()] = iv
+        return parsed
+
+    parsed_pairs: dict[str, int] = {}
+    for token in text.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid --state-molecularity token {item!r}. Expected 'STATE=N' or JSON object."
+            )
+        k_str, v_str = item.split("=", 1)
+        iv = int(v_str.strip())
+        if iv < 1:
+            raise ValueError(f"--state-molecularity value for '{k_str.strip()}' must be >= 1, got {iv!r}.")
+        parsed_pairs[k_str.strip()] = iv
+    return parsed_pairs
 
 
 def _validated_pressure_atm(args: argparse.Namespace, fallback: float = 1.0) -> float:
@@ -89,8 +152,9 @@ def _build_ts_diagnostics(
     ts_states: tuple[str, ...],
     opt_logs: dict[str, Any],
     hessians: dict[str, Any],
+    geometries: dict[str, tuple[list[str], np.ndarray]] | None = None,
 ) -> dict[str, Any]:
-    """Builds honest TS convergence diagnostics without fabricating N_imag == 1."""
+    """Builds honest TS convergence diagnostics without fabricating N_imag == 1 or masking clashes."""
     diag: dict[str, Any] = {}
     for ts_name in ts_states:
         opt_info = opt_logs.get(ts_name, {})
@@ -100,18 +164,34 @@ def _build_ts_diagnostics(
         fmax_val = float(opt_info.get("fmax_ev_ang", hessians.get(ts_name, {}).get("fmax_ev_ang", float("nan"))))
         is_first_order = n_imag == 1
         grad_ok = bool(opt_info.get("converged", False))
-        status = "CONVERGED_FIRST_ORDER_SADDLE" if (grad_ok and is_first_order) else "FAILED_SADDLE_CONVERGENCE"
+        clash_report: dict[str, Any] | None = None
+        geom_ok = True
+        if geometries is not None and ts_name in geometries:
+            syms, coords = geometries[ts_name]
+            clash_report = check_nuclear_clash(syms, coords)
+            geom_ok = not clash_report["has_clash"]
+        if not geom_ok:
+            status = "FAILED_UNPHYSICAL_GEOMETRY"
+        elif grad_ok and is_first_order:
+            status = "CONVERGED_FIRST_ORDER_SADDLE"
+        else:
+            status = "FAILED_SADDLE_CONVERGENCE"
         entry: dict[str, Any] = {
             "status": status,
             "method": opt_info.get("method", "unknown"),
             "gradient_converged": grad_ok,
+            "geometry_valid": geom_ok,
             "fmax_ev_ang": fmax_val,
             "n_imag": n_imag,
             "imag_freqs_cm1": imag_freqs,
-            "is_first_order_saddle": is_first_order,
+            "is_first_order_saddle": bool(is_first_order and geom_ok),
         }
-        if not (grad_ok and is_first_order):
+        if clash_report is not None:
+            entry["nuclear_clash"] = clash_report
+        if not (grad_ok and is_first_order and geom_ok):
             reasons: list[str] = []
+            if not geom_ok and clash_report is not None:
+                reasons.append(f"Unphysical nuclear clash detected: {clash_report['summary']}")
             if not grad_ok:
                 reasons.append(f"TS optimizer did not meet gradient fmax tolerance (fmax={fmax_val:.5f} eV/A)")
             if not is_first_order:
@@ -144,7 +224,15 @@ def _run_mlff_stage(
         require_same_atom_order=True,
     )
 
-    calc = build_aimnet2_calculator(charge=charge, multiplicity=mult, model=args.aimnet_model)
+    calc = build_aimnet2_calculator(
+        charge=charge,
+        multiplicity=mult,
+        model=args.aimnet_model,
+        open_shell_qualified=bool(getattr(args, "open_shell_aimnet", False)),
+    )
+    eff_solvent, _ = resolve_solvent_eps(args.solvent, args.eps)
+    raw_phase = "gas" if (args.solvation_model.lower() == "gas" or eff_solvent in {"gas", "vacuum"}) else args.solvation_model.lower()
+    phase_mode, standard_state = resolve_standard_state(getattr(args, "standard_state", "auto"), raw_phase)
     symbols = loaded["R"]["symbols"]
     work_xyz_dir = out_dir / "mlff_geometries"
     work_xyz_dir.mkdir(parents=True, exist_ok=True)
@@ -201,6 +289,8 @@ def _run_mlff_stage(
             calc=calc,
             rmsd_threshold_ang=0.25,
             fmax_threshold_ev_ang=0.02,
+            standard_state=standard_state,
+            phase_mode=phase_mode,
         )
         intermediate_discovery = {
             k: v for k, v in disc.items() if k not in {"coords", "hessian"}
@@ -320,10 +410,17 @@ def _run_mlff_stage(
             temp_k=args.temp_k,
             pressure_atm=pressure_atm,
             calc=calc,
+            standard_state=standard_state,
+            phase_mode=phase_mode,
         )
 
     ts_names = tuple(ts_name for ts_name, _, _ in ts_pairs)
-    ts_diagnostics = _build_ts_diagnostics(ts_names, opt_logs, hessians)
+    ts_diagnostics = _build_ts_diagnostics(
+        ts_names,
+        opt_logs,
+        hessians,
+        geometries={ts_name: (symbols, relaxed[ts_name]) for ts_name in ts_names},
+    )
 
     # Write top-level ts_polished.xyz for the primary/highest-energy TS right after MLFF stage
     primary_ts = "TS" if "TS" in relaxed else max(ts_names, key=lambda s: float(hessians[s]["aimnet2_energy_ev"]))
@@ -381,12 +478,21 @@ def _run_mlff_stage(
     if irc_frames_combined:
         write_multi_xyz(out_dir / "irc_path.xyz", symbols, irc_frames_combined, irc_comments_combined)
 
+    explicit_mol = _parse_state_molecularity_arg(getattr(args, "state_molecularity", None))
+    state_molecularity = infer_state_molecularity(
+        final_states_check,
+        explicit_molecularity=explicit_mol or None,
+        reactant_molecularity=getattr(args, "reactant_molecularity", None),
+        product_molecularity=getattr(args, "product_molecularity", None),
+    )
+
     mlff_stage_payload: dict[str, Any] = {
         "case_name": case_name,
         "reaction_equation": eff_eq,
         "pathway_mode": pathway_mode,
         "input_mode": input_mode,
         "stationary_points": list(active_states),
+        "state_molecularity": state_molecularity,
         "charge": charge,
         "multiplicity": mult,
         "temp_k": args.temp_k,
@@ -423,11 +529,39 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
 
     dft_results: dict[str, Any] = {}
     cpu_benchmarks: dict[str, Any] = {}
+    dft_disp = resolve_dft_dispersion(args.xc, args.disp)
+    basis_info = resolve_dft_basis(
+        args.basis,
+        charge=charge,
+        auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+        allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
+    )
+    eff_basis = str(basis_info["basis"])
 
     for st in active_states:
         syms = loaded[st]["symbols"]
         coords = loaded[st]["coords"]
         primary_engine = "gpu" if args.dft_engine in {"gpu", "both"} else "cpu"
+        clash_report = check_nuclear_clash(syms, coords)
+        if clash_report["has_clash"]:
+            msg = f"Pre-DFT nuclear clash guard rejected state '{st}': {clash_report['summary']}"
+            logger.warning("%s — skipping PySCF DFT single point.", msg)
+            dft_results[st] = {
+                "engine": primary_engine,
+                "converged": False,
+                "status": "FAILED_UNPHYSICAL_GEOMETRY",
+                "error": msg,
+                "nuclear_clash": clash_report,
+                "e_tot_ha": None,
+                "basis": eff_basis,
+                "xc": args.xc,
+                "disp": dft_disp["disp"],
+                "nlc": dft_disp["nlc"] or "none",
+                "grid_level": int(args.grid_level),
+                "nlc_grid_level": int(args.nlc_grid_level) if dft_disp["nlc"] else None,
+                "wall_seconds": 0.0,
+            }
+            continue
         dft_results[st] = run_pyscf_single_point(
             symbols=syms,
             coords=coords,
@@ -441,7 +575,10 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
             solvation_model=args.solvation_model,
             engine=primary_engine,
             grid_level=args.grid_level,
+            nlc_grid_level=args.nlc_grid_level,
             gas_phase_ftmw_lock=args.gas_phase_ftmw_lock,
+            auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+            allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
         )
         if args.dft_engine == "both" and (args.benchmark_all_cpu or st == "R"):
             cpu_benchmarks[st] = run_pyscf_single_point(
@@ -457,7 +594,10 @@ def _run_dft_stage(args: argparse.Namespace, out_dir: Path, charge: int, mult: i
                 solvation_model=args.solvation_model,
                 engine="cpu",
                 grid_level=args.grid_level,
+                nlc_grid_level=args.nlc_grid_level,
                 gas_phase_ftmw_lock=args.gas_phase_ftmw_lock,
+                auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+                allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
             )
 
     payload = {
@@ -485,21 +625,49 @@ def _run_assemble_stage(
     active_states = tuple(str(s) for s in mlff_data.get("stationary_points", STATIONARY_STATES))
     loaded = load_reaction_inputs(geom_dir, required_states=active_states, candidate_states=active_states)
 
+    explicit_mol_cli = _parse_state_molecularity_arg(getattr(args, "state_molecularity", None))
+    merged_explicit_mol: dict[str, int] = {}
+    if isinstance(mlff_data.get("state_molecularity"), dict):
+        for k, v in mlff_data["state_molecularity"].items():
+            merged_explicit_mol[str(k)] = int(v)
+    merged_explicit_mol.update(explicit_mol_cli)
+
+    resolved_molecularity = infer_state_molecularity(
+        loaded,
+        explicit_molecularity=merged_explicit_mol or None,
+        reactant_molecularity=getattr(args, "reactant_molecularity", None),
+        product_molecularity=getattr(args, "product_molecularity", None),
+    )
+
     states_data: dict[str, Any] = {}
     for st in active_states:
         states_data[st] = {
             "symbols": loaded[st]["symbols"],
             "coords": loaded[st]["coords"],
+            "n_molecules": resolved_molecularity[st],
             "hessian": mlff_data["hessians"][st],
             "dft": dft_data["dft_results"][st],
             "dft_cpu_benchmark": dft_data.get("cpu_benchmarks", {}).get(st),
         }
 
     eff_solvent, eff_eps = resolve_solvent_eps(args.solvent, args.eps)
+    dft_disp = resolve_dft_dispersion(args.xc, args.disp)
     eff_eq = eq or mlff_data.get("reaction_equation") or (
         "R -> TS -> P" if active_states == ELEMENTARY_STATIONARY_STATES else "R -> TS1 -> Int_tet -> TS2 -> P"
     )
     pressure_atm = _validated_pressure_atm(args, fallback=float(mlff_data.get("pressure_atm", 1.0)))
+    ref_dft_basis = (dft_data.get("dft_results", {}).get("R") or {}).get("basis")
+    if ref_dft_basis:
+        eff_basis = str(ref_dft_basis)
+    else:
+        eff_basis = str(
+            resolve_dft_basis(
+                args.basis,
+                charge=charge,
+                auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+                allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
+            )["basis"]
+        )
     metadata = {
         "case_name": case_name,
         "pathway_mode": mlff_data.get(
@@ -512,9 +680,14 @@ def _run_assemble_stage(
         "ts_diagnostics": mlff_data.get("ts_diagnostics"),
         "temp_k": args.temp_k,
         "pressure_atm": pressure_atm,
-        "basis": args.basis,
+        "standard_state": getattr(args, "standard_state", "auto"),
+        "state_molecularity": resolved_molecularity,
+        "basis": eff_basis,
         "xc": args.xc,
-        "disp": args.disp,
+        "disp": dft_disp["disp"],
+        "nlc": dft_disp["nlc"] or "none",
+        "grid_level": int(args.grid_level),
+        "nlc_grid_level": int(args.nlc_grid_level) if dft_disp["nlc"] else None,
         "solvation_model": args.solvation_model,
         "solvent_name": eff_solvent,
         "eps": eff_eps,
@@ -596,6 +769,8 @@ def _require_executable_python(executable: str, label: str) -> str:
 
 def _cmd_rxn_profile(args: argparse.Namespace) -> int:
     pressure_atm = _validated_pressure_atm(args)
+    # Method Matrix v4 Guard G7: fail closed on VV10 + Grimme dispersion before any MLFF/DFT work
+    resolve_dft_dispersion(args.xc, args.disp)
     spec = get_builtin_spec(args.spec) if args.spec else None
     charge = args.charge if args.charge is not None else (spec["charge"] if spec else 0)
     mult = args.multiplicity if args.multiplicity is not None else (spec["multiplicity"] if spec else 1)
@@ -603,6 +778,23 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
     eq: str | None = args.reaction_equation or (spec["reaction_equation"] if spec else None)
     if args.expected_formula is None and spec is not None:
         args.expected_formula = spec["formula"]
+
+    # Fail-closed safety gates before creating output directory or running MLFF/DFT work
+    if args.stage in {"all", "mlff"}:
+        validate_aimnet2_spin_model(
+            multiplicity=mult,
+            model=args.aimnet_model,
+            open_shell_qualified=bool(getattr(args, "open_shell_aimnet", False)),
+        )
+    if args.stage in {"all", "dft"}:
+        resolve_dft_basis(
+            args.basis,
+            charge=charge,
+            auto_diffuse_anions=bool(getattr(args, "auto_diffuse_anions", False)),
+            allow_non_diffuse_anion=bool(getattr(args, "allow_non_diffuse_anion", False)),
+        )
+    if getattr(args, "state_molecularity", None) is not None:
+        _parse_state_molecularity_arg(args.state_molecularity)
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -662,12 +854,13 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
             "--solvent", str(args.solvent),
             "--temp-k", str(args.temp_k),
             "--pressure-atm", str(pressure_atm),
-            "--basis", str(args.basis),
+            "--standard-state", str(args.standard_state),
             "--xc", str(args.xc),
             "--disp", str(args.disp),
             "--solvation-model", str(args.solvation_model),
             "--dft-engine", str(args.dft_engine),
             "--grid-level", str(args.grid_level),
+            "--nlc-grid-level", str(args.nlc_grid_level),
             "--ts-method", str(args.ts_method),
             "--ts-max-steps", str(args.ts_max_steps),
             "--neb-images", str(args.neb_images),
@@ -675,6 +868,20 @@ def _cmd_rxn_profile(args: argparse.Namespace) -> int:
             "--pathway-mode", str(args.pathway_mode),
             "--case-name", case_name,
         ]
+        if args.basis is not None:
+            base_flags.extend(["--basis", str(args.basis)])
+        if args.auto_diffuse_anions:
+            base_flags.append("--auto-diffuse-anions")
+        if args.allow_non_diffuse_anion:
+            base_flags.append("--allow-non-diffuse-anion")
+        if getattr(args, "open_shell_aimnet", False):
+            base_flags.append("--open-shell-aimnet")
+        if getattr(args, "reactant_molecularity", None) is not None:
+            base_flags.extend(["--reactant-molecularity", str(args.reactant_molecularity)])
+        if getattr(args, "product_molecularity", None) is not None:
+            base_flags.extend(["--product-molecularity", str(args.product_molecularity)])
+        if getattr(args, "state_molecularity", None):
+            base_flags.extend(["--state-molecularity", str(args.state_molecularity)])
         if eq is not None:
             base_flags.extend(["--reaction-equation", eq])
         if args.eps is not None:
@@ -748,13 +955,77 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Ideal-gas reference pressure in atm for RRHO/qRRHO thermochemistry (must be > 0; default: 1.0).",
     )
-    p_rxn.add_argument("--basis", "--dft-basis", dest="basis", type=str, default="def2-tzvpp")
-    p_rxn.add_argument("--xc", type=str, default="wb97x")
-    p_rxn.add_argument("--disp", type=str, default="d3zero")
+    p_rxn.add_argument(
+        "--standard-state",
+        choices=["auto", "1M_solution", "1atm_gas"],
+        default="auto",
+        help="Thermochemistry standard state: 'auto' uses '1M_solution' (+1.894 kcal/mol at 298.15 K) for solvated runs and '1atm_gas' for gas phase.",
+    )
+    p_rxn.add_argument(
+        "--reactant-molecularity",
+        type=_positive_int,
+        default=None,
+        help="Explicit reactant molecularity (n_molecules for R; defaults to covalent-graph fragment count).",
+    )
+    p_rxn.add_argument(
+        "--product-molecularity",
+        type=_positive_int,
+        default=None,
+        help="Explicit product molecularity (n_molecules for P; defaults to covalent-graph fragment count).",
+    )
+    p_rxn.add_argument(
+        "--state-molecularity",
+        type=str,
+        default=None,
+        help="Explicit per-state molecularity map as JSON ('{\"R\": 2, \"TS\": 1, \"P\": 1}') or 'R=2,TS=1,P=1'.",
+    )
+    p_rxn.add_argument(
+        "--basis",
+        "--dft-basis",
+        dest="basis",
+        type=str,
+        default=None,
+        help="PySCF AO basis (defaults to 'def2-tzvppd' for charge < 0 anions and 'def2-tzvpp' for charge >= 0).",
+    )
+    p_rxn.add_argument(
+        "--auto-diffuse-anions",
+        action="store_true",
+        help="Automatically upgrade non-diffuse basis sets (e.g., def2-tzvpp -> def2-tzvppd) for anionic calculations (charge < 0) with provenance logging.",
+    )
+    p_rxn.add_argument(
+        "--allow-non-diffuse-anion",
+        action="store_true",
+        help="Explicitly override the anionic diffuse basis gate and run a non-diffuse basis with charge < 0.",
+    )
+    p_rxn.add_argument(
+        "--xc",
+        type=str,
+        default=DEFAULT_DFT_XC,
+        help=(
+            "PySCF exchange-correlation functional (default: wb97m_v, Method Matrix v4 wB97M-V). "
+            "VV10 functionals (wb97m_v, wb97x_v) automatically enable nonlocal VV10 (mf.nlc='vv10'). "
+            "Other Method Matrix v4 options: r2scan (+ --disp d4), b3lypg (+ --disp d3bj)."
+        ),
+    )
+    p_rxn.add_argument(
+        "--disp",
+        type=str,
+        default=DEFAULT_DFT_DISP,
+        help=(
+            "Grimme dispersion for non-VV10 functionals: none, d3bj, d4, d3zero (default: none). "
+            "Guard G7 rejects any Grimme dispersion with wb97m_v/wb97x_v (VV10 double-counting)."
+        ),
+    )
     p_rxn.add_argument("--solvation-model", choices=["pcm", "ddcosmo", "gas"], default="pcm")
     p_rxn.add_argument("--dft-engine", choices=["cpu", "gpu", "both"], default="cpu")
-    p_rxn.add_argument("--grid-level", type=int, default=3)
+    p_rxn.add_argument("--grid-level", type=int, default=DEFAULT_DFT_GRID_LEVEL)
+    p_rxn.add_argument("--nlc-grid-level", type=int, default=DEFAULT_DFT_NLC_GRID_LEVEL)
     p_rxn.add_argument("--aimnet-model", type=str, default="aimnet2")
+    p_rxn.add_argument(
+        "--open-shell-aimnet",
+        action="store_true",
+        help="Explicitly declare that a custom local AIMNet2 checkpoint is open-shell qualified for multiplicity > 1.",
+    )
     p_rxn.add_argument("--pathway-mode", choices=["auto", "5pt", "3pt"], default="auto")
     p_rxn.add_argument("--ts-method", choices=["auto", "prfo", "sella"], default="auto")
     p_rxn.add_argument("--ts-max-steps", type=int, default=60)

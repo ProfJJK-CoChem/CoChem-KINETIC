@@ -1,4 +1,4 @@
-"""Zero-mock tests for KineticHPCDispatcher and exact DF-wB97X-D3(0) method labeling."""
+"""Zero-mock tests for KineticHPCDispatcher and Method Matrix v4 DFT method labeling / Guard G7."""
 
 from __future__ import annotations
 
@@ -13,29 +13,133 @@ import numpy as np
 import pytest
 
 from cochem_kinetic.chem312_specs import write_xyz
-from cochem_kinetic.cli import build_parser
+from cochem_kinetic.cli import build_parser, main as cli_main
 from cochem_kinetic.engine.hpc_dispatcher import (
     DEFAULT_ENTRYPOINT_MODULE,
     KineticHPCDispatcher as PackageHPCDispatcher,
 )
 from cochem_kinetic.rxn_profile import (
+    DEFAULT_DFT_DISP,
+    DEFAULT_DFT_XC,
     R_KCAL_MOL_K,
+    VV10_FUNCTIONALS,
     assemble_and_export_profile,
     compute_rrho_thermochemistry,
     format_dft_method_label,
+    resolve_dft_dispersion,
+    run_pyscf_single_point,
 )
 from kinetic_core.engine.hpc_dispatcher import (
     KineticHPCDispatcher as CoreHPCDispatcher,
 )
 
+H2_SYMBOLS = ["H", "H"]
+H2_COORDS = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.741]], dtype=np.float64)
+
 
 def test_format_dft_method_label_distinguishes_wb97x_d3_zero() -> None:
+    """Explicit non-Matrix bare 2008 wB97X + d3zero is still labeled honestly as D3(0)."""
     label = format_dft_method_label("wb97x", "d3zero")
     assert label == "DF-wB97X-D3(0)"
     assert label != "DF-wB97X-D3"
-    assert format_dft_method_label("wb97x", "d3bj") == "DF-wB97X-D3(BJ)"
+    assert format_dft_method_label("wb97x", "d3bj") == "DF-wB97X-D3BJ"
     assert format_dft_method_label("wb97x", "none") == "DF-wB97X"
-    assert format_dft_method_label("wb97m_v", None) == "DF-wB97M-V"
+
+
+def test_format_dft_method_label_method_matrix_v4() -> None:
+    """Method Matrix v4 functionals: wB97M-V, wB97X-V, r2SCAN-D4, B3LYP-D3BJ."""
+    for xc in ("wb97m_v", "wb97m-v", "WB97M_V"):
+        for disp in (None, "", "none", "NONE"):
+            assert format_dft_method_label(xc, disp) == "DF-wB97M-V"
+    for xc in ("wb97x_v", "wb97x-v"):
+        assert format_dft_method_label(xc, "none") == "DF-wB97X-V"
+    assert format_dft_method_label("r2scan", "d4") == "DF-r2SCAN-D4"
+    assert format_dft_method_label("b3lypg", "d3bj") == "DF-B3LYP-D3BJ"
+    assert format_dft_method_label("b3lyp", "D3BJ") == "DF-B3LYP-D3BJ"
+    # Missing xc falls back to the Method Matrix v4 default, never bare wB97X-D3(0)
+    assert format_dft_method_label(None, None) == "DF-wB97M-V"
+
+
+def test_method_matrix_v4_defaults_enable_vv10_without_grimme() -> None:
+    assert DEFAULT_DFT_XC == "wb97m_v"
+    assert DEFAULT_DFT_DISP == "none"
+    assert VV10_FUNCTIONALS == {"wb97m_v", "wb97m-v", "wb97x_v", "wb97x-v"}
+    assert resolve_dft_dispersion(DEFAULT_DFT_XC, DEFAULT_DFT_DISP) == {
+        "xc": "wb97m_v",
+        "disp": "none",
+        "nlc": "vv10",
+    }
+    assert resolve_dft_dispersion("wb97x-v", None)["nlc"] == "vv10"
+    assert resolve_dft_dispersion("r2scan", "D4") == {"xc": "r2scan", "disp": "d4", "nlc": ""}
+    assert resolve_dft_dispersion("b3lypg", "d3bj") == {"xc": "b3lypg", "disp": "d3bj", "nlc": ""}
+    assert resolve_dft_dispersion("wb97x", "d3zero") == {"xc": "wb97x", "disp": "d3zero", "nlc": ""}
+
+    args = build_parser().parse_args(["rxn-profile", "--input-dir", "in_dir", "--output-dir", "out_dir"])
+    assert args.xc == "wb97m_v"
+    assert args.disp == "none"
+    assert format_dft_method_label(args.xc, args.disp) == "DF-wB97M-V"
+
+
+@pytest.mark.parametrize("xc", ["wb97m_v", "wb97m-v", "wb97x_v", "wb97x-v", "WB97M_V"])
+@pytest.mark.parametrize("disp", ["d3zero", "d3bj", "d4", "D3BJ"])
+def test_guard_g7_rejects_vv10_plus_grimme_dispersion(xc: str, disp: str) -> None:
+    """Guard G7: VV10 functionals + any Grimme D3/D4 double-counts dispersion -> ValueError."""
+    with pytest.raises(ValueError, match="Guard G7"):
+        resolve_dft_dispersion(xc, disp)
+    with pytest.raises(ValueError, match="Guard G7"):
+        format_dft_method_label(xc, disp)
+    # Real single-point entrypoint fails closed before importing PySCF or running SCF
+    with pytest.raises(ValueError, match="Guard G7"):
+        run_pyscf_single_point(
+            symbols=H2_SYMBOLS,
+            coords=H2_COORDS,
+            basis="def2-svp",
+            xc=xc,
+            disp=disp,
+            solvation_model="gas",
+            solvent_name="gas",
+        )
+
+
+def test_cli_guard_g7_fails_closed_before_any_stage_work(tmp_path: Path) -> None:
+    out_dir = tmp_path / "g7_out"
+    with pytest.raises(ValueError, match="Guard G7"):
+        cli_main(
+            [
+                "rxn-profile",
+                "--input-dir",
+                str(tmp_path / "missing_in"),
+                "--output-dir",
+                str(out_dir),
+                "--xc",
+                "wb97m_v",
+                "--disp",
+                "d3bj",
+                "--stage",
+                "validate",
+            ]
+        )
+    assert not out_dir.exists()
+
+
+def test_pyscf_default_single_point_is_df_wb97m_v_with_native_vv10() -> None:
+    """Real PySCF run of the Method Matrix v4 default: DF-wB97M-V, nlc=vv10, zero Grimme dispersion."""
+    pytest.importorskip("pyscf")
+    res = run_pyscf_single_point(
+        symbols=H2_SYMBOLS,
+        coords=H2_COORDS,
+        basis="def2-svp",
+        solvation_model="gas",
+        solvent_name="gas",
+        grid_level=2,
+    )
+    assert res["converged"] is True
+    assert res["xc"] == "wb97m_v"
+    assert res["disp"] == "none"
+    assert res["nlc"] == "vv10"
+    assert res["method_label"] == "DF-wB97M-V"
+    assert res["e_dispersion_ha"] == 0.0
+    assert -1.25 < res["e_tot_ha"] < -1.05
 
 
 def test_hpc_dispatcher_rejects_nonexistent_worker_module() -> None:
@@ -322,4 +426,8 @@ def test_rrho_thermochemistry_pressure_shift_matches_ideal_gas_rt_ln_p(tmp_path:
     assert results_json["pressure_atm"] == pytest.approx(10.0)
     assert results_json["metadata"]["pressure_atm"] == pytest.approx(10.0)
     assert results_json["states"]["R"]["hessian"]["thermo"]["pressure_atm"] == pytest.approx(10.0)
-    assert "10.0 atm" in Path(exported["md_path"]).read_text(encoding="utf-8")
+    md_text = Path(exported["md_path"]).read_text(encoding="utf-8")
+    assert "10.0 atm" in md_text
+    # Metadata without xc/disp falls back to the Method Matrix v4 default label
+    assert "`DF-wB97M-V/def2-tzvpp`" in md_text
+    assert "D3(0)" not in md_text

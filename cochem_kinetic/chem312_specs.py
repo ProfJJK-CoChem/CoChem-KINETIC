@@ -35,6 +35,7 @@ absence of nuclear clashes.
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,24 @@ import numpy as np
 
 STATIONARY_STATES: tuple[str, ...] = ("R", "TS1", "Int_tet", "TS2", "P")
 ELEMENTARY_STATIONARY_STATES: tuple[str, ...] = ("R", "TS", "P")
+
+# Element-aware physical minimum interatomic distances (Angstrom) for pre-DFT nuclear-clash guard.
+# Rejects catastrophic MLFF collapses (e.g., C-N = 0.757 A) while permitting authentic triple bonds
+# (N#N ~ 1.10 A, C#N ~ 1.15 A), tight H-transfer TS bonds (~0.80-1.10 A), and H2 (0.74 A).
+MIN_HEAVY_HEAVY_DIST_ANG: float = 0.90
+MIN_H_HEAVY_DIST_ANG: float = 0.65
+MIN_H_H_DIST_ANG: float = 0.55
+_HYDROGEN_SYMBOLS: frozenset[str] = frozenset({"H", "D"})
+_ELEMENT_TOKEN_RE = re.compile(r"^\s*([A-Za-z]+)")
+
+
+def _normalize_element_symbol(symbol: str) -> str:
+    """Normalize element labels including PySCF-style indexed/case variants (e.g. 'h', 'H1', 'D2')."""
+    match = _ELEMENT_TOKEN_RE.match(str(symbol or ""))
+    if not match:
+        return str(symbol or "").strip()
+    token = match.group(1)
+    return token[0].upper() + token[1:].lower()
 
 # Static dielectric constants (298.15 K) for continuum PCM / ddCOSMO solvation
 SOLVENT_DIELECTRICS: dict[str, float] = {
@@ -572,6 +591,91 @@ def validate_electron_spin_consistency(symbols: list[str], charge: int, multipli
             f"Electron/spin parity mismatch: {n_electrons} electrons cannot have multiplicity {multiplicity}."
         )
     return n_electrons
+
+
+def check_nuclear_clash(
+    symbols: list[str],
+    coords: np.ndarray,
+    *,
+    min_heavy_heavy_ang: float = MIN_HEAVY_HEAVY_DIST_ANG,
+    min_h_heavy_ang: float = MIN_H_HEAVY_DIST_ANG,
+    min_h_h_ang: float = MIN_H_H_DIST_ANG,
+) -> dict[str, Any]:
+    """Element-aware nuclear-clash check rejecting unphysically short interatomic contacts.
+
+    Returns a structured diagnostic report with ``has_clash``, ``valid``, ``min_dist_ang``,
+    ``min_heavy_heavy_dist_ang``, ``violations``, and human-readable ``summary``.
+    """
+    syms = list(symbols)
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape != (len(syms), 3):
+        raise ValueError(f"Coords shape {arr.shape} does not match {len(syms)} atoms.")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Non-finite coordinates detected during nuclear-clash check.")
+
+    min_dist = float("inf")
+    min_pair: list[int] | None = None
+    min_pair_label: str | None = None
+    min_hh_dist = float("inf")
+    violations: list[dict[str, Any]] = []
+
+    for i in range(len(syms)):
+        is_hi = _normalize_element_symbol(syms[i]) in _HYDROGEN_SYMBOLS
+        for j in range(i + 1, len(syms)):
+            is_hj = _normalize_element_symbol(syms[j]) in _HYDROGEN_SYMBOLS
+            d = float(np.linalg.norm(arr[i] - arr[j]))
+            if d < min_dist:
+                min_dist = d
+                min_pair = [i, j]
+                min_pair_label = f"{syms[i]}{i}-{syms[j]}{j}"
+            if is_hi and is_hj:
+                pair_type = "H-H"
+                threshold = float(min_h_h_ang)
+            elif is_hi or is_hj:
+                pair_type = "H-heavy"
+                threshold = float(min_h_heavy_ang)
+            else:
+                pair_type = "heavy-heavy"
+                threshold = float(min_heavy_heavy_ang)
+                if d < min_hh_dist:
+                    min_hh_dist = d
+            if d < threshold:
+                violations.append(
+                    {
+                        "atoms": [i, j],
+                        "label": f"{syms[i]}{i}-{syms[j]}{j}",
+                        "elements": [syms[i], syms[j]],
+                        "pair_type": pair_type,
+                        "distance_ang": round(d, 6),
+                        "threshold_ang": threshold,
+                    }
+                )
+
+    violations.sort(key=lambda v: float(v["distance_ang"]))
+    has_clash = bool(violations)
+    summary = (
+        "; ".join(
+            f"{v['label']}={v['distance_ang']:.4f} A (< {v['threshold_ang']:.2f} A {v['pair_type']})"
+            for v in violations[:5]
+        )
+        if has_clash
+        else "ok"
+    )
+    return {
+        "has_clash": has_clash,
+        "valid": not has_clash,
+        "min_dist_ang": round(min_dist, 6) if math.isfinite(min_dist) else None,
+        "min_pair": min_pair,
+        "min_pair_label": min_pair_label,
+        "min_heavy_heavy_dist_ang": round(min_hh_dist, 6) if math.isfinite(min_hh_dist) else None,
+        "thresholds_ang": {
+            "heavy_heavy": float(min_heavy_heavy_ang),
+            "h_heavy": float(min_h_heavy_ang),
+            "h_h": float(min_h_h_ang),
+        },
+        "violations": violations,
+        "summary": summary,
+    }
 
 
 def validate_stationary_stoichiometry(
