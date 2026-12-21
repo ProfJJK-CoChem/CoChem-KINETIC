@@ -64,7 +64,7 @@ def test_list_specs_registers_all_six_chem312_teams(capsys: pytest.CaptureFixtur
             1,
             formula,
         )
-        assert spec["institution"] == "Tennessee Tech University"
+        assert spec["institution"] == "Cumberland University" and spec["collaborator_institution"] == "Tennessee Tech University"
 
 
 @pytest.mark.parametrize(

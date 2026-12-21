@@ -1,7 +1,7 @@
 """
 CHEM 312 Spring 2027 Balanced Elementary Reaction Specifications & Stoichiometry Validator
 ------------------------------------------------------------------------------------------
-Institution: Tennessee Tech University (CHEM 312 Spring 2027 CURE)
+Institution: Cumberland University — partnering with Tennessee Tech University CP-FTMW Collaborator (CHEM 312 Spring 2027 CURE)
 
 Provides locked, atom- and charge-balanced monomer and Week 10 reaction specifications for
 all 6 CHEM 312 Spring 2027 teams:
@@ -123,7 +123,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team1_propargyl_formate_monomer": {
         "name": "team1_propargyl_formate_monomer",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family A (Neutral Formate Monomer)",
         "team": "Team 1",
         "reaction_equation": "Propargyl formate monomer (HCOOCH2C#CH)",
@@ -141,7 +142,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team1_propargyl_formate": {
         "name": "team1_propargyl_formate",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family A (Formates, Amberlyst-15 modeled as CH3SO3H proton shuttle)",
         "team": "Team 1",
         "reaction_equation": "HC#C-CH2OH + HCOOH + CH3SO3H -> HCOOCH2C#CH + H2O + CH3SO3H",
@@ -164,7 +166,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team2_difluoroethyl_formate_monomer": {
         "name": "team2_difluoroethyl_formate_monomer",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family A (Fluorinated Neutral Formate Monomer)",
         "team": "Team 2",
         "reaction_equation": "2,2-Difluoroethyl formate monomer (HCOOCH2CHF2)",
@@ -182,7 +185,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team2_difluoroethyl_formate": {
         "name": "team2_difluoroethyl_formate",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family A (Fluorinated Formates, Amberlyst-15 modeled as CH3SO3H proton shuttle)",
         "team": "Team 2",
         "reaction_equation": "CHF2CH2OH + HCOOH + CH3SO3H -> HCOOCH2CHF2 + H2O + CH3SO3H",
@@ -205,7 +209,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team3_trifluoroethyl_formate_monomer": {
         "name": "team3_trifluoroethyl_formate_monomer",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family A (Trifluorinated Neutral Formate Monomer)",
         "team": "Team 3",
         "reaction_equation": "2,2,2-Trifluoroethyl formate monomer (HCOOCH2CF3)",
@@ -223,7 +228,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team3_trifluoroethyl_formate": {
         "name": "team3_trifluoroethyl_formate",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family A (Trifluorinated Formates, Amberlyst-15 modeled as CH3SO3H proton shuttle)",
         "team": "Team 3",
         "reaction_equation": "CF3CH2OH + HCOOH + CH3SO3H -> HCOOCH2CF3 + H2O + CH3SO3H",
@@ -246,7 +252,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team4_ec_monomer": {
         "name": "team4_ec_monomer",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Cyclic Carbonate Monomer)",
         "team": "Team 4",
         "reaction_equation": "Ethylene carbonate monomer (C3H4O3)",
@@ -264,7 +271,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team4_ec_cyclization": {
         "name": "team4_ec_cyclization",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Anionic Carbonate Transesterification - 5-exo-trig Cyclization)",
         "team": "Team 4",
         "reaction_equation": "-O-CH2CH2-OC(=O)OMe -> TS1 -> Int_tet -> TS2 -> EC + MeO-",
@@ -287,7 +295,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team4_diol_dmc_intermolecular": {
         "name": "team4_diol_dmc_intermolecular",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Anionic Carbonate Transesterification - Intermolecular Step)",
         "team": "Team 4 (Step 1)",
         "reaction_equation": "HO-CH2CH2-O- + (CH3O)2C=O -> TS1 -> Int_tet -> TS2 -> HO-CH2CH2-OC(=O)OMe + MeO-",
@@ -310,7 +319,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team5_pc_monomer": {
         "name": "team5_pc_monomer",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Chiral Cyclic Carbonate Monomer)",
         "team": "Team 5",
         "reaction_equation": "(+-)-Propylene carbonate monomer (C4H6O3)",
@@ -328,7 +338,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team5_pc_cyclization": {
         "name": "team5_pc_cyclization",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Anionic Chiral Cyclic Carbonate - 5-exo-trig Cyclization)",
         "team": "Team 5",
         "reaction_equation": "-O-CH2CH(CH3)-OC(=O)OMe -> TS1 -> Int_tet -> TS2 -> PC + MeO-",
@@ -351,7 +362,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team5_diol_dmc_intermolecular": {
         "name": "team5_diol_dmc_intermolecular",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Anionic Chiral Carbonate Transesterification - Intermolecular Step)",
         "team": "Team 5 (Step 1)",
         "reaction_equation": "HO-CH2CH(CH3)-O- + (CH3O)2C=O -> TS1 -> Int_tet -> TS2 -> HO-CH2CH(CH3)-OC(=O)OMe + MeO-",
@@ -374,7 +386,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team6_emc_monomer": {
         "name": "team6_emc_monomer",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Open-Chain Carbonate Monomer)",
         "team": "Team 6",
         "reaction_equation": "Ethyl methyl carbonate monomer (CH3CH2OC(=O)OCH3)",
@@ -392,7 +405,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team6_emc_transesterification": {
         "name": "team6_emc_transesterification",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Anionic Open Carbonate Transesterification)",
         "team": "Team 6",
         "reaction_equation": "EtO- + (CH3O)2C=O -> TS1 -> Int_tet -> TS2 -> EMC + MeO-",
@@ -415,7 +429,8 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
     "team6_d4_ec_isotopologue": {
         "name": "team6_d4_ec_isotopologue",
         "course": "CHEM 312 Spring 2027",
-        "institution": "Tennessee Tech University",
+        "institution": "Cumberland University",
+        "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Weeks 6-8 Deuterated Ethylene Carbonate Isotopologue)",
         "team": "Team 6 (Weeks 6-8)",
         "reaction_equation": "d4-Ethylene carbonate isotopologue (C3D4O3)",
