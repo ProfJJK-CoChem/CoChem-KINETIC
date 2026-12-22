@@ -96,6 +96,89 @@ def heavy_atom_rmsd(symbols: list[str], coords_a: np.ndarray, coords_b: np.ndarr
     return kabsch_rmsd(coords_a, coords_b, atom_mask=heavy_mask)
 
 
+def heavy_atom_kabsch_hungarian_rmsd(
+    symbols: list[str],
+    coords_a: np.ndarray,
+    coords_b: np.ndarray,
+) -> float:
+    """
+    Computes permutation-aware heavy-atom Kabsch + element-grouped Hungarian RMSD
+    in Angstrom. Always returns ``<= heavy_atom_rmsd(symbols, coords_a, coords_b)``,
+    handling arbitrary rigid rotations and symmetry-equivalent heavy-atom
+    permutations cleanly while remaining exact when atom ordering already matches.
+    """
+    direct = heavy_atom_rmsd(symbols, coords_a, coords_b)
+    try:
+        from scipy.optimize import linear_sum_assignment
+    except ImportError:
+        return direct
+
+    a = np.asarray(coords_a, dtype=np.float64)
+    b = np.asarray(coords_b, dtype=np.float64)
+    heavy_idx = [i for i, sym in enumerate(symbols) if str(sym).strip() not in {"H", "D"}]
+    if not heavy_idx:
+        heavy_idx = list(range(len(symbols)))
+
+    ha = a[heavy_idx]
+    hb = b[heavy_idx]
+    h_syms = [str(symbols[i]).strip() for i in heavy_idx]
+
+    by_elem: dict[str, list[int]] = {}
+    for local_i, sym in enumerate(h_syms):
+        by_elem.setdefault(sym, []).append(local_i)
+    if all(len(idxs) <= 1 for idxs in by_elem.values()):
+        return direct
+
+    ha_c = ha - np.mean(ha, axis=0)
+    hb_c = hb - np.mean(hb, axis=0)
+
+    def _kabsch_rot(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+        cov = src.T @ dst
+        u_mat, _, vt_mat = np.linalg.svd(cov)
+        rot = vt_mat.T @ u_mat.T
+        if np.linalg.det(rot) < 0.0:
+            vt_mat[-1, :] *= -1.0
+            rot = vt_mat.T @ u_mat.T
+        return rot
+
+    def _principal_frame(pts: np.ndarray) -> np.ndarray:
+        _, _, vt = np.linalg.svd(pts, full_matrices=False)
+        frame = vt.T
+        if np.linalg.det(frame) < 0.0:
+            frame[:, -1] *= -1.0
+        return frame
+
+    # Seed candidate rotations: direct Kabsch + 4 proper principal-axis orientations
+    seed_rots: list[np.ndarray] = [_kabsch_rot(ha_c, hb_c)]
+    fa = _principal_frame(ha_c)
+    fb = _principal_frame(hb_c)
+    for signs in ((1.0, 1.0, 1.0), (1.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, 1.0)):
+        seed_rots.append(fb @ np.diag(signs) @ fa.T)
+
+    best_rmsd = direct
+    for rot in seed_rots:
+        cur_rot = rot
+        for _ in range(3):
+            ha_aligned = ha_c @ cur_rot.T
+            perm = list(range(len(heavy_idx)))
+            for idxs in by_elem.values():
+                if len(idxs) <= 1:
+                    continue
+                sub_a = ha_aligned[idxs]
+                sub_b = hb_c[idxs]
+                diff = sub_a[:, np.newaxis, :] - sub_b[np.newaxis, :, :]
+                cost = np.sum(diff * diff, axis=2)
+                row_ind, col_ind = linear_sum_assignment(cost)
+                for r_i, c_i in zip(row_ind, col_ind):
+                    perm[idxs[int(r_i)]] = idxs[int(c_i)]
+            hb_perm = hb_c[perm]
+            cur_rot = _kabsch_rot(ha_c, hb_perm)
+            cand_rmsd = float(np.sqrt(np.mean(np.sum((ha_c @ cur_rot.T - hb_perm) ** 2, axis=1))))
+            if cand_rmsd < best_rmsd:
+                best_rmsd = cand_rmsd
+    return float(best_rmsd)
+
+
 def build_connectivity_graph(
     symbols: list[str],
     coords: np.ndarray,
@@ -290,19 +373,23 @@ class IRCTracerEngine:
             fwd_end, fwd_energy = relax_fn(fwd_end)
 
         # Evaluate both pairings: (rev->A, fwd->B) vs (rev->B, fwd->A)
-        rmsd_ra = heavy_atom_rmsd(symbols, rev_end, ref_a_coords)
-        rmsd_fb = heavy_atom_rmsd(symbols, fwd_end, ref_b_coords)
-        rmsd_rb = heavy_atom_rmsd(symbols, rev_end, ref_b_coords)
-        rmsd_fa = heavy_atom_rmsd(symbols, fwd_end, ref_a_coords)
+        rmsd_ra = heavy_atom_kabsch_hungarian_rmsd(symbols, rev_end, ref_a_coords)
+        rmsd_fb = heavy_atom_kabsch_hungarian_rmsd(symbols, fwd_end, ref_b_coords)
+        rmsd_rb = heavy_atom_kabsch_hungarian_rmsd(symbols, rev_end, ref_b_coords)
+        rmsd_fa = heavy_atom_kabsch_hungarian_rmsd(symbols, fwd_end, ref_a_coords)
 
         if (rmsd_ra + rmsd_fb) <= (rmsd_rb + rmsd_fa):
             orientation = "reverse->A, forward->B"
             end_a, end_b = rev_end, fwd_end
             rmsd_a, rmsd_b = rmsd_ra, rmsd_fb
+            rev_rmsd, fwd_rmsd = rmsd_ra, rmsd_fb
+            rev_matched_ref, fwd_matched_ref = "A", "B"
         else:
             orientation = "forward->A, reverse->B"
             end_a, end_b = fwd_end, rev_end
             rmsd_a, rmsd_b = rmsd_fa, rmsd_rb
+            rev_rmsd, fwd_rmsd = rmsd_rb, rmsd_fa
+            rev_matched_ref, fwd_matched_ref = "B", "A"
 
         graph_ref_a = build_connectivity_graph(symbols, ref_a_coords, covalent_scale=covalent_scale)
         graph_ref_b = build_connectivity_graph(symbols, ref_b_coords, covalent_scale=covalent_scale)
@@ -326,6 +413,12 @@ class IRCTracerEngine:
             "orientation": orientation,
             "endpoint_a_coords": end_a,
             "endpoint_b_coords": end_b,
+            "forward_endpoint_coords": fwd_end,
+            "reverse_endpoint_coords": rev_end,
+            "forward_matched_ref": fwd_matched_ref,
+            "reverse_matched_ref": rev_matched_ref,
+            "irc_forward_rmsd_angstrom": float(fwd_rmsd),
+            "irc_reverse_rmsd_angstrom": float(rev_rmsd),
             "reverse_relaxed_energy": float(rev_energy),
             "forward_relaxed_energy": float(fwd_energy),
             "rmsd_a_ang": float(rmsd_a),
