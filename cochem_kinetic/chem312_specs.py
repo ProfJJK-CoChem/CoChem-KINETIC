@@ -559,7 +559,7 @@ def write_xyz(
     lines = [str(len(symbols)), comment]
     for sym, xyz in zip(symbols, arr):
         lines.append(f"{sym:<2s} {xyz[0]:16.10f} {xyz[1]:16.10f} {xyz[2]:16.10f}")
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return p
 
 
@@ -584,7 +584,7 @@ def write_multi_xyz(
         lines.append(comment)
         for sym, xyz in zip(symbols, arr):
             lines.append(f"{sym:<2s} {xyz[0]:16.10f} {xyz[1]:16.10f} {xyz[2]:16.10f}")
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return p
 
 
