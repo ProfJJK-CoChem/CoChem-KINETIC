@@ -594,9 +594,37 @@ def _run_mlff_stage(
             )
             ep_a_coords = irc.get("endpoint_a_coords")
             ep_b_coords = irc.get("endpoint_b_coords")
-            irc_reports[ts_name] = {
-                k: v for k, v in irc.items() if k not in {"path_coords", "endpoint_a_coords", "endpoint_b_coords"}
+            fwd_end_coords = irc.get("forward_endpoint_coords")
+            rev_end_coords = irc.get("reverse_endpoint_coords")
+            ref_to_state = {"A": left_st, "B": right_st}
+            fwd_matched = ref_to_state.get(str(irc.get("forward_matched_ref", "B")), right_st)
+            rev_matched = ref_to_state.get(str(irc.get("reverse_matched_ref", "A")), left_st)
+            irc_entry: dict[str, Any] = {
+                k: v
+                for k, v in irc.items()
+                if k
+                not in {
+                    "path_coords",
+                    "endpoint_a_coords",
+                    "endpoint_b_coords",
+                    "forward_endpoint_coords",
+                    "reverse_endpoint_coords",
+                }
             }
+            irc_entry["irc_matched_minima"] = {"reverse": rev_matched, "forward": fwd_matched}
+            if fwd_end_coords is not None:
+                fwd_arr = np.asarray(fwd_end_coords, dtype=np.float64)
+                fwd_xyz_name = f"irc_{ts_name.lower()}_forward_end.xyz"
+                write_xyz(out_dir / fwd_xyz_name, symbols, fwd_arr, f"{case_name} | {ts_name} IRC forward -> {fwd_matched}")
+                irc_entry["forward_endpoint_xyz"] = fwd_xyz_name
+                irc_entry["forward_endpoint_coords"] = [[round(float(c), 8) for c in row] for row in fwd_arr.tolist()]
+            if rev_end_coords is not None:
+                rev_arr = np.asarray(rev_end_coords, dtype=np.float64)
+                rev_xyz_name = f"irc_{ts_name.lower()}_reverse_end.xyz"
+                write_xyz(out_dir / rev_xyz_name, symbols, rev_arr, f"{case_name} | {ts_name} IRC reverse -> {rev_matched}")
+                irc_entry["reverse_endpoint_xyz"] = rev_xyz_name
+                irc_entry["reverse_endpoint_coords"] = [[round(float(c), 8) for c in row] for row in rev_arr.tolist()]
+            irc_reports[ts_name] = irc_entry
             if "path_energies" in irc:
                 irc_reports[ts_name]["path_energies"] = [float(x) for x in irc["path_energies"]]
             if "path_coords" in irc and len(irc["path_coords"]) > 0:
@@ -704,7 +732,9 @@ def _run_mlff_stage(
 
     mlff_gate_strict_passed = len(dft_gate_reasons) == 0
     allow_unconverged_dft = bool(getattr(args, "allow_unconverged_dft", False))
+    gate_overridden = bool(allow_unconverged_dft and not mlff_gate_strict_passed)
     dft_gate_passed = bool(mlff_gate_strict_passed or allow_unconverged_dft)
+    publication_eligible = bool(mlff_gate_strict_passed and not gate_overridden)
 
     # Write top-level ts_polished.xyz ONLY if the primary TS has no nuclear clash
     primary_ts = "TS" if "TS" in relaxed else max(ts_names, key=lambda s: float(hessians[s]["aimnet2_energy_ev"]))
@@ -738,6 +768,8 @@ def _run_mlff_stage(
         "dft_gate_passed": dft_gate_passed,
         "mlff_gate_strict_passed": mlff_gate_strict_passed,
         "allow_unconverged_dft": allow_unconverged_dft,
+        "gate_overridden": gate_overridden,
+        "publication_eligible": publication_eligible,
         "dft_gate_reasons": dft_gate_reasons,
         "state_molecularity": state_molecularity,
         "charge": charge,
@@ -1093,7 +1125,14 @@ def _run_merge_dft_stage(
             dst_geom_dir.mkdir(parents=True, exist_ok=True)
             for xyz_f in sorted(src_geom_dir.glob("*.xyz")):
                 shutil.copyfile(xyz_f, dst_geom_dir / xyz_f.name)
-        for pattern in ("neb_path.xyz", "irc_path.xyz", "neb_*_path.xyz", "irc_*_path.xyz"):
+        for pattern in (
+            "neb_path.xyz",
+            "irc_path.xyz",
+            "neb_*_path.xyz",
+            "irc_*_path.xyz",
+            "irc_*_forward_end.xyz",
+            "irc_*_reverse_end.xyz",
+        ):
             for traj_f in sorted(mlff_dir.glob(pattern)):
                 if traj_f.is_file():
                     shutil.copyfile(traj_f, out_dir / traj_f.name)
@@ -1184,6 +1223,11 @@ def _run_assemble_stage(
         "stationary_points": list(active_states),
         "stationary_point_status": mlff_data.get("stationary_point_status"),
         "dft_gate_passed": mlff_data.get("dft_gate_passed"),
+        "mlff_gate_strict_passed": mlff_data.get("mlff_gate_strict_passed"),
+        "allow_unconverged_dft": bool(
+            getattr(args, "allow_unconverged_dft", False) or mlff_data.get("allow_unconverged_dft", False)
+        ),
+        "gate_overridden": bool(mlff_data.get("gate_overridden", False)),
         "intermediate_discovery": mlff_data.get("intermediate_discovery"),
         "ts_diagnostics": mlff_data.get("ts_diagnostics"),
         "temp_k": args.temp_k,

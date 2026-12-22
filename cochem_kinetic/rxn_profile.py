@@ -19,9 +19,9 @@ Stages:
      Grimme qRRHO thermochemistry.
   4. Bidirectional mass-weighted IRC connectivity verification (IRCTracerEngine)
      confirming < 0.15 A heavy-atom RMSD and identical covalent bond graphs.
-  5. PySCF / GPU4PySCF Method Matrix v4 DF-wB97M-V/def2-TZVPP (or def2-SVP; native
-     nonlocal VV10, no Grimme D3/D4) + PCM/ddCOSMO single-point energies, wall-clock
-     timing telemetry, CSV/Markdown tables, and SHA-256 manifest.
+  5. PySCF / GPU4PySCF Method Matrix v4 DF-wB97M-V/def2-TZVPP (or def2-TZVPPD for
+     anions; native nonlocal VV10, no Grimme D3/D4) + PCM/ddCOSMO single-point energies,
+     wall-clock timing telemetry, CSV/Markdown tables, and SHA-256 manifest.
 """
 
 from __future__ import annotations
@@ -55,6 +55,7 @@ from cochem_kinetic.math.thermodynamics import grimes_qrrho_entropy
 from kinetic_core.irc_tracer import (
     IRCTracerEngine,
     build_connectivity_graph,
+    heavy_atom_kabsch_hungarian_rmsd,
     heavy_atom_rmsd,
     kabsch_rmsd,
 )
@@ -1808,6 +1809,50 @@ def is_diffuse_basis(basis: str) -> bool:
     return False
 
 
+_PUBLICATION_GRADE_NEUTRAL_BASES: frozenset[str] = frozenset(
+    {
+        "def2-tzvpp",
+        "def2-tzvppd",
+        "ma-def2-tzvpp",
+        "def2-qzvp",
+        "def2-qzvpd",
+        "def2-qzvpp",
+        "def2-qzvppd",
+        "cc-pvtz",
+        "aug-cc-pvtz",
+        "cc-pvqz",
+        "aug-cc-pvqz",
+        "cc-pv5z",
+        "aug-cc-pv5z",
+        "pc-2",
+        "aug-pc-2",
+        "pc-3",
+        "aug-pc-3",
+        "pcseg-2",
+        "aug-pcseg-2",
+        "pcseg-3",
+        "aug-pcseg-3",
+    }
+)
+
+
+def is_basis_downgrade(basis: str | None, charge: int = 0) -> bool:
+    """
+    Returns True if `basis` is a smaller / non-publication-grade AO basis relative
+    to the CoChem Method Matrix v4 default (`def2-TZVPP` for neutral/cationic
+    species, `def2-TZVPPD` for anionic species with `charge < 0`).
+
+    When `--auto-diffuse-anions` upgrades `def2-TZVPP` -> `def2-tzvppd` for `Q < 0`,
+    the effective basis `def2-tzvppd` is NOT a downgrade (`False`).
+    """
+    raw = str(basis or "").strip().lower().replace("_", "-")
+    if not raw:
+        return False
+    if int(charge) < 0 and not is_diffuse_basis(raw):
+        return True
+    return raw not in _PUBLICATION_GRADE_NEUTRAL_BASES
+
+
 def resolve_dft_basis(
     basis: str | None,
     charge: int = 0,
@@ -2717,6 +2762,7 @@ def assemble_and_export_profile(
             "is_first_order_saddle": bool(is_first_order_saddle_st),
             "n_imag": n_imag if n_imag >= 0 else "PENDING",
             "imag_freq_cm1": imag_freq_num,
+            "nu_imag_cm1": imag_freq_num,
             "irc_connected_strict": irc_connected_strict,
             "active_bond_displacement_verified": active_bond_verified,
             "ts_saddle_valid": ts_saddle_valid_st,
@@ -2733,7 +2779,9 @@ def assemble_and_export_profile(
                 rxn_export_entry["active_atom_indices"] = active_atom_indices
                 rxn_export_entry["active_atom_indices_source"] = active_atom_source
             if active_bond_delta_ang is not None:
-                rxn_export_entry["active_bond_delta_ang"] = round(float(active_bond_delta_ang), 5)
+                ab_round = round(float(active_bond_delta_ang), 5)
+                rxn_export_entry["active_bond_delta_ang"] = ab_round
+                rxn_export_entry["active_bond_displacement_angstrom"] = ab_round
         rxn_export_states[st] = rxn_export_entry
 
         rows.append(
@@ -2798,19 +2846,82 @@ def assemble_and_export_profile(
         str(metadata.get("xc") or DEFAULT_DFT_XC),
         str(metadata.get("disp") or DEFAULT_DFT_DISP),
     )
-    default_display_basis = (
-        DEFAULT_ANION_DFT_BASIS if int(stoich_report.get("charge", 0)) < 0 else DEFAULT_DFT_BASIS
+    charge_int = int(stoich_report.get("charge", 0))
+    default_display_basis = DEFAULT_ANION_DFT_BASIS if charge_int < 0 else DEFAULT_DFT_BASIS
+    display_basis = str(metadata.get("basis") or default_display_basis)
+    basis_downgrade = is_basis_downgrade(display_basis, charge=charge_int)
+
+    ts_all_first_order = bool(
+        ts_states
+        and all(int(states_data[st].get("hessian", {}).get("thermo", {}).get("n_imag", -1)) == 1 for st in ts_states)
+        and not any(st in unphysical_geometries for st in ts_states)
     )
-    display_basis = metadata.get("basis") or default_display_basis
+    ts_all_tiered_g3_valid = bool(
+        ts_states and all(stationary_point_status[st]["ts_saddle_valid"] is True for st in ts_states)
+    )
+    minima_states = [st for st in ordered_states if not st.upper().startswith("TS")]
+    minima_all_valid = all(
+        stationary_point_status[st]["n_imag"] == 0 and st not in unphysical_geometries
+        for st in minima_states
+    )
+    irc_bools = [
+        stationary_point_status[st]["irc_connected_strict"]
+        for st in ts_states
+        if isinstance(stationary_point_status[st]["irc_connected_strict"], bool)
+    ]
+    all_irc_connected: bool | None = all(irc_bools) if irc_bools else None
+    strict_gate_passed = bool(
+        (
+            metadata.get("mlff_gate_strict_passed")
+            if isinstance(metadata.get("mlff_gate_strict_passed"), bool)
+            else True
+        )
+        and ts_all_tiered_g3_valid
+        and minima_all_valid
+    )
+    allow_unconverged_dft = bool(metadata.get("allow_unconverged_dft", False))
+    gate_overridden = bool(
+        metadata.get("gate_overridden", False)
+        or (allow_unconverged_dft and (not strict_gate_passed or all_irc_connected is False))
+    )
+    dft_gate_passed = bool(
+        metadata.get("dft_gate_passed")
+        if isinstance(metadata.get("dft_gate_passed"), bool)
+        else (strict_gate_passed or allow_unconverged_dft)
+    )
+    publication_eligible = bool(
+        (not gate_overridden)
+        and strict_gate_passed
+        and (all_irc_connected is not False)
+        and (not basis_downgrade)
+    )
+
     md_lines = [
         f"# {case_name} — {n_pts}-Stationary-Point Reaction Profile",
         "",
-        f"- **Reaction:** `{reaction_equation}`",
-        f"- **Pathway Mode:** `{pathway_mode}` (`{input_mode}`)",
-        f"- **Formula / Charge / Spin:** `{stoich_report['formula']}` ({stoich_report['n_atoms']} atoms, Q = {stoich_report['charge']}, M = {stoich_report['multiplicity']})",
-        f"- **DFT Level:** `{dft_method_label}/{display_basis}` + `{metadata.get('solvation_model', 'pcm').upper()}({metadata.get('solvent_name', 'acetonitrile')}, eps={metadata.get('eps', 'N/A')})`",
-        f"- **Thermochemistry Temperature / Pressure / Standard State:** `{eff_temp_k} K`, `{eff_pressure_atm} atm`, `{standard_state}` (1 atm -> 1 M shift = `{ss_shift_1mol_kcal:+.4f} kcal/mol` per species; AIMNet2 Hessian + RRHO / Grimme qRRHO)",
     ]
+    if gate_overridden:
+        md_lines.extend(
+            [
+                "> **WARNING — MLFF SADDLE GATE OVERRIDDEN (`gate_overridden: true`, `publication_eligible: false`):** "
+                "This run bypassed the Tiered G3 saddle/minimum gate (`allow_unconverged_dft=true`). "
+                "Results are for diagnostic/teaching inspection ONLY and MUST NOT enter publication tables.",
+                "",
+            ]
+        )
+    md_lines.extend(
+        [
+            f"- **Reaction:** `{reaction_equation}`",
+            f"- **Pathway Mode:** `{pathway_mode}` (`{input_mode}`)",
+            f"- **Formula / Charge / Spin:** `{stoich_report['formula']}` ({stoich_report['n_atoms']} atoms, Q = {stoich_report['charge']}, M = {stoich_report['multiplicity']})",
+            f"- **DFT Level:** `{dft_method_label}/{display_basis}` + `{metadata.get('solvation_model', 'pcm').upper()}({metadata.get('solvent_name', 'acetonitrile')}, eps={metadata.get('eps', 'N/A')})`",
+            f"- **Thermochemistry Temperature / Pressure / Standard State:** `{eff_temp_k} K`, `{eff_pressure_atm} atm`, `{standard_state}` (1 atm -> 1 M shift = `{ss_shift_1mol_kcal:+.4f} kcal/mol` per species; AIMNet2 Hessian + RRHO / Grimme qRRHO)",
+        ]
+    )
+    if basis_downgrade:
+        md_lines.append(
+            f"- **Basis Downgrade Stamp:** `basis_downgrade=true` (`{display_basis}` < publication default `{default_display_basis}`; `publication_eligible=false`)"
+        )
     if geometry_phase_caveat is not None:
         md_lines.append(f"- **Geometry/Phase Caveat:** {geometry_phase_caveat}")
     md_lines.extend(
@@ -2860,16 +2971,205 @@ def assemble_and_export_profile(
     md_path = out / "stationary_table.md"
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8", newline="\n")
 
-    # Write full machine-readable results.json (strip huge arrays from IRC if present)
+    # Export canonical rxn_export_v1/ directory (cochem.rxn-export/1) with geometric IRC endpoints (POD6-05)
+    rxn_export_dir = out / "rxn_export_v1"
+    rxn_export_dir.mkdir(parents=True, exist_ok=True)
+    for st in ordered_states:
+        shutil.copyfile(xyz_paths[st], rxn_export_dir / f"{st}.xyz")
+    if "R" in xyz_paths:
+        shutil.copyfile(xyz_paths["R"], rxn_export_dir / "reactant.xyz")
+    if "P" in xyz_paths:
+        shutil.copyfile(xyz_paths["P"], rxn_export_dir / "product.xyz")
+    if ts_polished_path is not None and ts_polished_path.is_file():
+        shutil.copyfile(ts_polished_path, rxn_export_dir / "ts_guess.xyz")
+    elif primary_ts_state is not None and primary_ts_state in xyz_paths:
+        shutil.copyfile(xyz_paths[primary_ts_state], rxn_export_dir / "ts_guess.xyz")
+    elif "R" in xyz_paths:
+        shutil.copyfile(xyz_paths["R"], rxn_export_dir / "ts_guess.xyz")
+
+    neb_src: Path | None = None
+    for cand in (
+        out / "neb_path.xyz",
+        Path(str(metadata["neb_path_file"])) if metadata.get("neb_path_file") else None,
+    ):
+        if cand is not None and cand.is_file():
+            neb_src = cand
+            break
+    if neb_src is not None:
+        shutil.copyfile(neb_src, rxn_export_dir / "neb_mep.xyz")
+    else:
+        mep_symbols = states_data[ordered_states[0]]["symbols"]
+        mep_coords = [np.asarray(states_data[st]["coords"], dtype=np.float64) for st in ordered_states]
+        mep_comments = [
+            f"{case_name} | MEP frame {idx}/{len(ordered_states) - 1} ({st})"
+            for idx, st in enumerate(ordered_states)
+        ]
+        write_multi_xyz(rxn_export_dir / "neb_mep.xyz", mep_symbols, mep_coords, mep_comments)
+
+    # Build clean_irc AND geometric IRC endpoint verification records (POD6-05)
     clean_irc: dict[str, Any] = {}
-    for k, v in irc_reports.items():
-        clean_irc[k] = {
+    irc_endpoints_by_ts: dict[str, Any] = {}
+    for ts_name, v in irc_reports.items():
+        base_entry = {
             ik: iv
             for ik, iv in v.items()
-            if ik not in {"path_coords", "path_energies", "endpoint_a_coords", "endpoint_b_coords"}
+            if ik
+            not in {
+                "path_coords",
+                "path_energies",
+                "endpoint_a_coords",
+                "endpoint_b_coords",
+                "forward_endpoint_coords",
+                "reverse_endpoint_coords",
+            }
         }
         if "path_energies" in v:
-            clean_irc[k]["path_energies_ev"] = [float(x) for x in v["path_energies"]]
+            base_entry["path_energies_ev"] = [float(x) for x in v["path_energies"]]
+
+        pair_default = ts_endpoint_pairs.get(ts_name)
+        left_ref = pair_default[0] if (pair_default and pair_default[0] in states_data) else None
+        right_ref = pair_default[1] if (pair_default and pair_default[1] in states_data) else None
+        orient = str(v.get("orientation") or "")
+
+        # Resolve matched minima names for reverse and forward endpoints
+        raw_matched = v.get("irc_matched_minima")
+        if isinstance(raw_matched, dict) and raw_matched.get("forward") and raw_matched.get("reverse"):
+            matched_minima: dict[str, str] | None = {
+                "reverse": str(raw_matched["reverse"]),
+                "forward": str(raw_matched["forward"]),
+            }
+        elif left_ref and right_ref:
+            if "forward->A" in orient or v.get("forward_matched_ref") == "A":
+                matched_minima = {"reverse": right_ref, "forward": left_ref}
+            else:
+                matched_minima = {"reverse": left_ref, "forward": right_ref}
+        else:
+            matched_minima = None
+
+        # Locate actual forward & reverse IRC endpoint coordinates if present in memory or on disk
+        fwd_coords_arr: np.ndarray | None = None
+        rev_coords_arr: np.ndarray | None = None
+        if v.get("forward_endpoint_coords") is not None:
+            fwd_coords_arr = np.asarray(v["forward_endpoint_coords"], dtype=np.float64)
+        if v.get("reverse_endpoint_coords") is not None:
+            rev_coords_arr = np.asarray(v["reverse_endpoint_coords"], dtype=np.float64)
+        if fwd_coords_arr is None and rev_coords_arr is None:
+            ep_a = v.get("endpoint_a_coords")
+            ep_b = v.get("endpoint_b_coords")
+            if ep_a is not None and ep_b is not None:
+                if "forward->A" in orient or v.get("forward_matched_ref") == "A":
+                    fwd_coords_arr = np.asarray(ep_a, dtype=np.float64)
+                    rev_coords_arr = np.asarray(ep_b, dtype=np.float64)
+                else:
+                    rev_coords_arr = np.asarray(ep_a, dtype=np.float64)
+                    fwd_coords_arr = np.asarray(ep_b, dtype=np.float64)
+        if fwd_coords_arr is None:
+            disk_fwd = out / f"irc_{ts_name.lower()}_forward_end.xyz"
+            if disk_fwd.is_file():
+                _, fwd_coords_arr, _ = read_xyz(disk_fwd)
+        if rev_coords_arr is None:
+            disk_rev = out / f"irc_{ts_name.lower()}_reverse_end.xyz"
+            if disk_rev.is_file():
+                _, rev_coords_arr, _ = read_xyz(disk_rev)
+
+        ts_syms = states_data[ts_name]["symbols"] if ts_name in states_data else states_data[ordered_states[0]]["symbols"]
+        fwd_rmsd: float | None = None
+        rev_rmsd: float | None = None
+        fwd_xyz_rel: str | None = None
+        rev_xyz_rel: str | None = None
+
+        if fwd_coords_arr is not None and rev_coords_arr is not None:
+            fwd_fname = f"irc_{ts_name.lower()}_forward_end.xyz"
+            rev_fname = f"irc_{ts_name.lower()}_reverse_end.xyz"
+            write_xyz(
+                rxn_export_dir / fwd_fname,
+                ts_syms,
+                fwd_coords_arr,
+                f"{case_name} | {ts_name} IRC forward endpoint",
+            )
+            write_xyz(
+                rxn_export_dir / rev_fname,
+                ts_syms,
+                rev_coords_arr,
+                f"{case_name} | {ts_name} IRC reverse endpoint",
+            )
+            fwd_xyz_rel = f"rxn_export_v1/{fwd_fname}"
+            rev_xyz_rel = f"rxn_export_v1/{rev_fname}"
+
+            if left_ref and right_ref:
+                r_left = np.asarray(states_data[left_ref]["coords"], dtype=np.float64)
+                r_right = np.asarray(states_data[right_ref]["coords"], dtype=np.float64)
+                d_rev_l = heavy_atom_kabsch_hungarian_rmsd(ts_syms, rev_coords_arr, r_left)
+                d_fwd_r = heavy_atom_kabsch_hungarian_rmsd(ts_syms, fwd_coords_arr, r_right)
+                d_rev_r = heavy_atom_kabsch_hungarian_rmsd(ts_syms, rev_coords_arr, r_right)
+                d_fwd_l = heavy_atom_kabsch_hungarian_rmsd(ts_syms, fwd_coords_arr, r_left)
+                if (d_rev_l + d_fwd_r) <= (d_rev_r + d_fwd_l):
+                    matched_minima = {"reverse": left_ref, "forward": right_ref}
+                    rev_rmsd = round(float(d_rev_l), 6)
+                    fwd_rmsd = round(float(d_fwd_r), 6)
+                else:
+                    matched_minima = {"reverse": right_ref, "forward": left_ref}
+                    rev_rmsd = round(float(d_rev_r), 6)
+                    fwd_rmsd = round(float(d_fwd_l), 6)
+            elif matched_minima is not None:
+                f_min = matched_minima["forward"]
+                r_min = matched_minima["reverse"]
+                if f_min in states_data:
+                    fwd_rmsd = round(
+                        float(heavy_atom_kabsch_hungarian_rmsd(ts_syms, fwd_coords_arr, states_data[f_min]["coords"])),
+                        6,
+                    )
+                if r_min in states_data:
+                    rev_rmsd = round(
+                        float(heavy_atom_kabsch_hungarian_rmsd(ts_syms, rev_coords_arr, states_data[r_min]["coords"])),
+                        6,
+                    )
+        else:
+            if isinstance(v.get("irc_forward_rmsd_angstrom"), (int, float)) and math.isfinite(float(v["irc_forward_rmsd_angstrom"])):
+                fwd_rmsd = round(float(v["irc_forward_rmsd_angstrom"]), 6)
+            elif isinstance(v.get("rmsd_a_ang"), (int, float)) and isinstance(v.get("rmsd_b_ang"), (int, float)):
+                if "forward->A" in orient or v.get("forward_matched_ref") == "A":
+                    fwd_rmsd = round(float(v["rmsd_a_ang"]), 6)
+                    rev_rmsd = round(float(v["rmsd_b_ang"]), 6)
+                else:
+                    rev_rmsd = round(float(v["rmsd_a_ang"]), 6)
+                    fwd_rmsd = round(float(v["rmsd_b_ang"]), 6)
+            if rev_rmsd is None and isinstance(v.get("irc_reverse_rmsd_angstrom"), (int, float)) and math.isfinite(float(v["irc_reverse_rmsd_angstrom"])):
+                rev_rmsd = round(float(v["irc_reverse_rmsd_angstrom"]), 6)
+
+        base_entry["irc_forward_rmsd_angstrom"] = fwd_rmsd
+        base_entry["irc_reverse_rmsd_angstrom"] = rev_rmsd
+        base_entry["irc_matched_minima"] = matched_minima
+        if fwd_xyz_rel is not None:
+            base_entry["forward_endpoint_xyz_relpath"] = fwd_xyz_rel
+        if rev_xyz_rel is not None:
+            base_entry["reverse_endpoint_xyz_relpath"] = rev_xyz_rel
+        clean_irc[ts_name] = base_entry
+
+        ep_record = dict(base_entry)
+        ep_record["symbols"] = list(ts_syms)
+        if fwd_coords_arr is not None:
+            ep_record["forward_endpoint_coords"] = [
+                [round(float(c), 8) for c in row] for row in fwd_coords_arr.tolist()
+            ]
+        if rev_coords_arr is not None:
+            ep_record["reverse_endpoint_coords"] = [
+                [round(float(c), 8) for c in row] for row in rev_coords_arr.tolist()
+            ]
+        irc_endpoints_by_ts[ts_name] = ep_record
+
+        if ts_name in rxn_export_states:
+            rxn_export_states[ts_name]["irc_forward_rmsd_angstrom"] = fwd_rmsd
+            rxn_export_states[ts_name]["irc_reverse_rmsd_angstrom"] = rev_rmsd
+            rxn_export_states[ts_name]["irc_matched_minima"] = matched_minima
+            if fwd_xyz_rel is not None:
+                rxn_export_states[ts_name]["irc_forward_endpoint_xyz_relpath"] = fwd_xyz_rel
+            if rev_xyz_rel is not None:
+                rxn_export_states[ts_name]["irc_reverse_endpoint_xyz_relpath"] = rev_xyz_rel
+        if ts_name in stationary_point_status:
+            stationary_point_status[ts_name]["irc_forward_rmsd_angstrom"] = fwd_rmsd
+            stationary_point_status[ts_name]["irc_reverse_rmsd_angstrom"] = rev_rmsd
+            stationary_point_status[ts_name]["irc_matched_minima"] = matched_minima
 
     clean_states: dict[str, Any] = {}
     for st in ordered_states:
@@ -2917,73 +3217,16 @@ def assemble_and_export_profile(
     metadata_out.setdefault("standard_state", standard_state)
     metadata_out.setdefault("geometry_phase_caveat", geometry_phase_caveat)
     metadata_out["state_molecularity"] = dict(resolved_molecularity)
-
-    ts_all_first_order = bool(
-        ts_states
-        and all(v == 1 for v in ts_n_imag_by_state.values())
-        and not any(st in unphysical_geometries for st in ts_states)
-    )
-    ts_all_tiered_g3_valid = bool(
-        ts_states and all(stationary_point_status[st]["ts_saddle_valid"] is True for st in ts_states)
-    )
-    minima_states = [st for st in ordered_states if not st.upper().startswith("TS")]
-    minima_all_valid = all(
-        stationary_point_status[st]["n_imag"] == 0 and st not in unphysical_geometries
-        for st in minima_states
-    )
-    irc_bools = [
-        stationary_point_status[st]["irc_connected_strict"]
-        for st in ts_states
-        if isinstance(stationary_point_status[st]["irc_connected_strict"], bool)
-    ]
-    all_irc_connected: bool | None = all(irc_bools) if irc_bools else None
-    dft_gate_passed = bool(
-        metadata.get("dft_gate_passed")
-        if isinstance(metadata.get("dft_gate_passed"), bool)
-        else (ts_all_tiered_g3_valid and minima_all_valid)
-    )
-
-    # Export canonical rxn_export_v1/ directory (cochem.rxn-export/1) with exact schema parity
-    rxn_export_dir = out / "rxn_export_v1"
-    rxn_export_dir.mkdir(parents=True, exist_ok=True)
-    for st in ordered_states:
-        shutil.copyfile(xyz_paths[st], rxn_export_dir / f"{st}.xyz")
-    if "R" in xyz_paths:
-        shutil.copyfile(xyz_paths["R"], rxn_export_dir / "reactant.xyz")
-    if "P" in xyz_paths:
-        shutil.copyfile(xyz_paths["P"], rxn_export_dir / "product.xyz")
-    if ts_polished_path is not None and ts_polished_path.is_file():
-        shutil.copyfile(ts_polished_path, rxn_export_dir / "ts_guess.xyz")
-    elif primary_ts_state is not None and primary_ts_state in xyz_paths:
-        shutil.copyfile(xyz_paths[primary_ts_state], rxn_export_dir / "ts_guess.xyz")
-    elif "R" in xyz_paths:
-        shutil.copyfile(xyz_paths["R"], rxn_export_dir / "ts_guess.xyz")
-
-    neb_src: Path | None = None
-    for cand in (
-        out / "neb_path.xyz",
-        Path(str(metadata["neb_path_file"])) if metadata.get("neb_path_file") else None,
-    ):
-        if cand is not None and cand.is_file():
-            neb_src = cand
-            break
-    if neb_src is not None:
-        shutil.copyfile(neb_src, rxn_export_dir / "neb_mep.xyz")
-    else:
-        mep_symbols = states_data[ordered_states[0]]["symbols"]
-        mep_coords = [np.asarray(states_data[st]["coords"], dtype=np.float64) for st in ordered_states]
-        mep_comments = [
-            f"{case_name} | MEP frame {idx}/{len(ordered_states) - 1} ({st})"
-            for idx, st in enumerate(ordered_states)
-        ]
-        write_multi_xyz(rxn_export_dir / "neb_mep.xyz", mep_symbols, mep_coords, mep_comments)
+    metadata_out["gate_overridden"] = gate_overridden
+    metadata_out["publication_eligible"] = publication_eligible
+    metadata_out["basis_downgrade"] = basis_downgrade
 
     irc_endpoints_payload: dict[str, Any] = {
         "schema": "cochem.irc-endpoints/1",
         "case_name": case_name,
         "pathway_mode": pathway_mode,
         "all_connected_strict": all_irc_connected,
-        "ts_irc": clean_irc,
+        "ts_irc": irc_endpoints_by_ts,
     }
     irc_endpoints_path = rxn_export_dir / "irc_endpoints.json"
     irc_endpoints_path.write_text(
@@ -2999,7 +3242,7 @@ def assemble_and_export_profile(
         "course_id": str(metadata.get("course_id") or "CHEM312"),
         "pathway_mode": pathway_mode,
         "input_mode": input_mode,
-        "charge": int(stoich_report["charge"]),
+        "charge": charge_int,
         "multiplicity": int(stoich_report["multiplicity"]),
         "formula": stoich_report.get("formula"),
         "n_atoms": int(stoich_report["n_atoms"]),
@@ -3012,7 +3255,11 @@ def assemble_and_export_profile(
         "standard_state_shift_1atm_to_1M_kcal_mol": float(ss_shift_1mol_kcal),
         "dft_method": dft_method_label,
         "dft_basis": display_basis,
+        "basis_downgrade": basis_downgrade,
         "dft_gate_passed": dft_gate_passed,
+        "gate_overridden": gate_overridden,
+        "allow_unconverged_dft": allow_unconverged_dft,
+        "publication_eligible": publication_eligible,
         "ts_all_first_order": ts_all_first_order,
         "ts_all_tiered_g3_valid": ts_all_tiered_g3_valid,
         "primary_ts_state": primary_ts_state,
@@ -3050,11 +3297,12 @@ def assemble_and_export_profile(
         "course_id": str(metadata.get("course_id") or "CHEM312"),
         "pathway_mode": pathway_mode,
         "input_mode": input_mode,
-        "charge": int(stoich_report["charge"]),
+        "charge": charge_int,
         "multiplicity": int(stoich_report["multiplicity"]),
         "formula": stoich_report.get("formula"),
         "method": f"AIMNet2 + {dft_method_label}",
         "basis": display_basis,
+        "basis_downgrade": basis_downgrade,
         "solvation": phase_mode,
         "solvent_name": solv_name_meta,
         "standard_state": standard_state,
@@ -3062,6 +3310,8 @@ def assemble_and_export_profile(
         "primary_ts_state": primary_ts_state,
         "n_imaginary_modes": primary_ts_nimag,
         "dft_gate_passed": dft_gate_passed,
+        "gate_overridden": gate_overridden,
+        "publication_eligible": publication_eligible,
         "ts_all_first_order": ts_all_first_order,
         "ts_all_tiered_g3_valid": ts_all_tiered_g3_valid,
         "artifacts": {
@@ -3098,6 +3348,9 @@ def assemble_and_export_profile(
         "ts_all_first_order": ts_all_first_order,
         "ts_all_tiered_g3_valid": ts_all_tiered_g3_valid,
         "dft_gate_passed": dft_gate_passed,
+        "gate_overridden": gate_overridden,
+        "publication_eligible": publication_eligible,
+        "basis_downgrade": basis_downgrade,
         "primary_ts_state": primary_ts_state,
         "barriers": barriers_summary,
         "metadata": metadata_out,
@@ -3148,6 +3401,9 @@ def assemble_and_export_profile(
         "ts_all_first_order": results_payload["ts_all_first_order"],
         "ts_all_tiered_g3_valid": ts_all_tiered_g3_valid,
         "dft_gate_passed": dft_gate_passed,
+        "gate_overridden": gate_overridden,
+        "publication_eligible": publication_eligible,
+        "basis_downgrade": basis_downgrade,
         "csv_path": str(csv_path),
         "md_path": str(md_path),
         "results_path": str(results_path),

@@ -37,12 +37,14 @@ from cochem_kinetic.rxn_profile import (
     assemble_and_export_profile,
     compute_rrho_thermochemistry,
     evaluate_tiered_g3_saddle,
+    is_basis_downgrade,
     load_reaction_inputs,
     merge_dft_shards,
     resolve_dft_basis,
     sha256_file,
     verify_active_bond_displacement,
 )
+from kinetic_core.irc_tracer import heavy_atom_kabsch_hungarian_rmsd, heavy_atom_rmsd
 
 
 # =============================================================================
@@ -805,3 +807,278 @@ def test_cli_parser_defaults_p_fmax_and_optional_student_ts1_ts2_loading(tmp_pat
     assert set(loaded.keys()) == set(STATIONARY_STATES)
     assert loaded["TS1"]["source_filename"] == "TS1.xyz"
     assert loaded["TS2"]["source_filename"] == "TS2.xyz"
+
+
+# =============================================================================
+# 5. Wave D Phase C: POD5-09 (gate_overridden), POD6-05 (Geometric IRC RMSD), POD5-12 (basis_downgrade)
+# =============================================================================
+
+
+def test_pod5_09_gate_overridden_and_publication_eligible_stamps(tmp_path: Path) -> None:
+    """POD5-09: Overridden MLFF gate stamps gate_overridden=True & publication_eligible=False in manifest & MD banner."""
+    symbols, coords_by_state, data, stoich = _make_5pt_profile_fixture()
+
+    thermo_ts1_twist = compute_rrho_thermochemistry(
+        symbols,
+        coords_by_state["TS1"],
+        np.array([-26.5, 410.0, 950.0, 1480.0, 2950.0, 3320.0], dtype=np.float64),
+        phase_mode="pcm",
+    )
+    hessians = {
+        "R": {"aimnet2_energy_ha": -168.42, "thermo": data["thermo"]["R"]},
+        "TS1": {"aimnet2_energy_ha": -168.395, "thermo": thermo_ts1_twist},
+        "Int_tet": {"aimnet2_energy_ha": -168.405, "thermo": data["thermo"]["Int_tet"]},
+        "TS2": {"aimnet2_energy_ha": -168.390, "thermo": data["thermo"]["TS2"]},
+        "P": {"aimnet2_energy_ha": -168.435, "thermo": data["thermo"]["P"]},
+    }
+    states_data = {
+        st: {
+            "symbols": symbols,
+            "coords": coords_by_state[st],
+            "hessian": hessians[st],
+            "dft": {
+                "converged": True,
+                "e_tot_ha": data["e_dft"][st],
+                "basis": "def2-tzvppd",
+                "engine": "cpu",
+                "wall_seconds": 1.0,
+            },
+        }
+        for st in STATIONARY_STATES
+    }
+
+    out_dir = tmp_path / "gate_overridden_run"
+    summary = assemble_and_export_profile(
+        output_dir=out_dir,
+        case_name="override_teaching_run",
+        reaction_equation="R -> TS1 -> Int_tet -> TS2 -> P",
+        states_data=states_data,
+        stoich_report=stoich,
+        irc_reports={"TS1": {"connected_strict": False}, "TS2": {"connected_strict": True}},
+        metadata={
+            "pathway_mode": "stepwise_5pt",
+            "input_mode": "5pt_explicit",
+            "stationary_points": list(STATIONARY_STATES),
+            "allow_unconverged_dft": True,
+            "mlff_gate_strict_passed": False,
+            "dft_gate_passed": True,
+            "basis": "def2-tzvppd",
+            "xc": "wb97m_v",
+            "disp": "none",
+            "solvation_model": "pcm",
+            "solvent_name": "acetonitrile",
+            "eps": 35.688,
+        },
+    )
+
+    assert summary["gate_overridden"] is True
+    assert summary["publication_eligible"] is False
+    assert summary["basis_downgrade"] is False
+
+    rxn_manifest = json.loads((out_dir / "rxn_export_v1" / "rxn_manifest.json").read_text(encoding="utf-8"))
+    assert rxn_manifest["gate_overridden"] is True
+    assert rxn_manifest["allow_unconverged_dft"] is True
+    assert rxn_manifest["publication_eligible"] is False
+    assert rxn_manifest["basis_downgrade"] is False
+
+    handoff_manifest = json.loads((out_dir / "rxn_export_v1" / "handoff_manifest.json").read_text(encoding="utf-8"))
+    assert handoff_manifest["gate_overridden"] is True
+    assert handoff_manifest["publication_eligible"] is False
+
+    md_text = (out_dir / "stationary_table.md").read_text(encoding="utf-8")
+    assert "MLFF SADDLE GATE OVERRIDDEN" in md_text
+    assert "`gate_overridden: true`" in md_text
+    assert "`publication_eligible: false`" in md_text
+
+
+def test_pod6_05_geometric_irc_endpoint_rmsd_and_coords_emission(tmp_path: Path) -> None:
+    """POD6-05: Hungarian+Kabsch RMSD and geometric IRC endpoints emitted in irc_endpoints.json & rxn_manifest.json."""
+    # Symmetry-permuted heavy atoms (O2 and O3 swapped on asymmetric bent propionate-like C-C-C(=O)O skeleton)
+    sym_coo = ["C", "C", "C", "O", "O"]
+    coords_a = np.array(
+        [
+            [0.00, 0.00, 0.00],    # C0 (carboxylate)
+            [-1.50, 0.00, 0.00],   # C1
+            [-2.20, 1.30, 0.40],   # C2 (off-axis asymmetric tail breaking C2 symmetry)
+            [0.70, 1.08, 0.00],    # O3
+            [0.70, -1.08, 0.00],   # O4
+        ],
+        dtype=np.float64,
+    )
+    coords_swapped = coords_a[[0, 1, 2, 4, 3]].copy()
+    direct_rmsd = heavy_atom_rmsd(sym_coo, coords_a, coords_swapped)
+    hungarian_rmsd = heavy_atom_kabsch_hungarian_rmsd(sym_coo, coords_a, coords_swapped)
+    assert direct_rmsd > 0.5
+    assert hungarian_rmsd < 1e-6
+
+    # Full 5-point profile with real forward/reverse IRC endpoint coordinates near adjacent minima
+    symbols, coords_by_state, data, stoich = _make_5pt_profile_fixture()
+    ts1_rev_ep = coords_by_state["R"] + np.array([[0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01], [0.0, 0.0, 0.0]])
+    ts1_fwd_ep = coords_by_state["Int_tet"] + np.array([[0.0, 0.01, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, -0.01], [0.0, 0.0, 0.0]])
+    ts2_rev_ep = coords_by_state["Int_tet"] + np.array([[0.01, 0.0, 0.0], [0.0, -0.01, 0.0], [0.0, 0.0, 0.01], [0.0, 0.0, 0.0]])
+    ts2_fwd_ep = coords_by_state["P"] + np.array([[0.0, 0.01, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, 0.01], [0.0, 0.0, 0.0]])
+
+    irc_reports = {
+        "TS1": {
+            "connected_strict": True,
+            "connected_rmsd": True,
+            "orientation": "reverse->A, forward->B",
+            "max_com_drift_ang": 1e-12,
+            "rmsd_a_ang": 0.01,
+            "rmsd_b_ang": 0.01,
+            "bond_graph_match_a": True,
+            "bond_graph_match_b": True,
+            "reverse_endpoint_coords": ts1_rev_ep,
+            "forward_endpoint_coords": ts1_fwd_ep,
+        },
+        "TS2": {
+            "connected_strict": True,
+            "connected_rmsd": True,
+            "orientation": "reverse->A, forward->B",
+            "max_com_drift_ang": 1e-12,
+            "rmsd_a_ang": 0.01,
+            "rmsd_b_ang": 0.01,
+            "bond_graph_match_a": True,
+            "bond_graph_match_b": True,
+            "reverse_endpoint_coords": ts2_rev_ep,
+            "forward_endpoint_coords": ts2_fwd_ep,
+        },
+    }
+    states_data = {
+        st: {
+            "symbols": symbols,
+            "coords": coords_by_state[st],
+            "hessian": {"aimnet2_energy_ha": data["e_dft"][st], "thermo": data["thermo"][st]},
+            "dft": {
+                "converged": True,
+                "e_tot_ha": data["e_dft"][st],
+                "basis": "def2-tzvppd",
+                "engine": "cpu",
+                "wall_seconds": 1.0,
+            },
+        }
+        for st in STATIONARY_STATES
+    }
+
+    out_dir = tmp_path / "pod6_05_geom_irc"
+    summary = assemble_and_export_profile(
+        output_dir=out_dir,
+        case_name="pod6_05_case",
+        reaction_equation="R -> TS1 -> Int_tet -> TS2 -> P",
+        states_data=states_data,
+        stoich_report=stoich,
+        irc_reports=irc_reports,
+        metadata={
+            "pathway_mode": "stepwise_5pt",
+            "input_mode": "5pt_explicit",
+            "stationary_points": list(STATIONARY_STATES),
+            "basis": "def2-tzvppd",
+            "xc": "wb97m_v",
+            "disp": "none",
+            "solvation_model": "pcm",
+            "solvent_name": "acetonitrile",
+            "eps": 35.688,
+        },
+    )
+    assert summary["publication_eligible"] is True
+    assert summary["gate_overridden"] is False
+    assert summary["basis_downgrade"] is False
+
+    rxn_dir = out_dir / "rxn_export_v1"
+    for ep_xyz in (
+        "irc_ts1_forward_end.xyz",
+        "irc_ts1_reverse_end.xyz",
+        "irc_ts2_forward_end.xyz",
+        "irc_ts2_reverse_end.xyz",
+    ):
+        ep_path = rxn_dir / ep_xyz
+        assert ep_path.is_file(), f"Missing {ep_xyz}"
+        assert b"\r\n" not in ep_path.read_bytes()
+
+    irc_ep_json = json.loads((rxn_dir / "irc_endpoints.json").read_text(encoding="utf-8"))
+    assert irc_ep_json["schema"] == "cochem.irc-endpoints/1"
+    ts2_ep = irc_ep_json["ts_irc"]["TS2"]
+    assert ts2_ep["irc_matched_minima"] == {"reverse": "Int_tet", "forward": "P"}
+    assert ts2_ep["irc_forward_rmsd_angstrom"] < 0.05
+    assert ts2_ep["irc_reverse_rmsd_angstrom"] < 0.05
+    assert ts2_ep["forward_endpoint_xyz_relpath"] == "rxn_export_v1/irc_ts2_forward_end.xyz"
+    assert ts2_ep["reverse_endpoint_xyz_relpath"] == "rxn_export_v1/irc_ts2_reverse_end.xyz"
+    assert len(ts2_ep["forward_endpoint_coords"]) == 4
+    assert len(ts2_ep["reverse_endpoint_coords"]) == 4
+
+    rxn_manifest = json.loads((rxn_dir / "rxn_manifest.json").read_text(encoding="utf-8"))
+    ts2_m = rxn_manifest["stationary_points"]["TS2"]
+    assert ts2_m["n_imag"] == 1
+    assert ts2_m["nu_imag_cm1"] == pytest.approx(-62.0)
+    assert ts2_m["imag_freq_cm1"] == pytest.approx(-62.0)
+    assert ts2_m["active_bond_displacement_angstrom"] >= 0.15
+    assert ts2_m["irc_forward_rmsd_angstrom"] == pytest.approx(ts2_ep["irc_forward_rmsd_angstrom"])
+    assert ts2_m["irc_reverse_rmsd_angstrom"] == pytest.approx(ts2_ep["irc_reverse_rmsd_angstrom"])
+    assert ts2_m["irc_matched_minima"] == {"reverse": "Int_tet", "forward": "P"}
+    assert ts2_m["irc_forward_endpoint_xyz_relpath"] == "rxn_export_v1/irc_ts2_forward_end.xyz"
+    assert ts2_m["irc_reverse_endpoint_xyz_relpath"] == "rxn_export_v1/irc_ts2_reverse_end.xyz"
+
+
+def test_pod5_12_basis_downgrade_stamp_and_docstring_clean(tmp_path: Path) -> None:
+    """POD5-12: Stale '(or def2-SVP' docstring removed and smaller basis stamps basis_downgrade=True."""
+    import cochem_kinetic.rxn_profile as rp_mod
+
+    assert "(or def2-SVP" not in (rp_mod.__doc__ or "")
+
+    # Basis downgrade classification preserves --auto-diffuse-anions upgrade on Q=-1
+    assert is_basis_downgrade("def2-TZVPP", charge=0) is False
+    assert is_basis_downgrade("def2-tzvppd", charge=-1) is False
+    assert is_basis_downgrade("def2-TZVPP", charge=-1) is True
+    assert is_basis_downgrade("def2-SVP", charge=0) is True
+    assert is_basis_downgrade("def2-SVPD", charge=-1) is True
+    assert is_basis_downgrade("def2-TZVP", charge=0) is True
+    assert is_basis_downgrade("sto-3g", charge=0) is True
+
+    upgraded = resolve_dft_basis("def2-TZVPP", charge=-1, auto_diffuse_anions=True)
+    assert is_basis_downgrade(upgraded["basis"], charge=-1) is False
+
+    # End-to-end rxn_manifest.json stamp when smaller basis def2-SVPD is passed
+    symbols, coords_by_state, data, stoich = _make_5pt_profile_fixture()
+    states_data = {
+        st: {
+            "symbols": symbols,
+            "coords": coords_by_state[st],
+            "hessian": {"aimnet2_energy_ha": data["e_dft"][st], "thermo": data["thermo"][st]},
+            "dft": {
+                "converged": True,
+                "e_tot_ha": data["e_dft"][st],
+                "basis": "def2-svpd",
+                "engine": "cpu",
+                "wall_seconds": 0.5,
+            },
+        }
+        for st in STATIONARY_STATES
+    }
+    out_dir = tmp_path / "downgraded_basis_run"
+    summary = assemble_and_export_profile(
+        output_dir=out_dir,
+        case_name="basis_downgrade_case",
+        reaction_equation="R -> TS1 -> Int_tet -> TS2 -> P",
+        states_data=states_data,
+        stoich_report=stoich,
+        irc_reports={"TS1": {"connected_strict": True}, "TS2": {"connected_strict": True}},
+        metadata={
+            "pathway_mode": "stepwise_5pt",
+            "input_mode": "5pt_explicit",
+            "stationary_points": list(STATIONARY_STATES),
+            "basis": "def2-svpd",
+            "xc": "wb97m_v",
+            "disp": "none",
+            "solvation_model": "pcm",
+            "solvent_name": "acetonitrile",
+            "eps": 35.688,
+        },
+    )
+    assert summary["basis_downgrade"] is True
+    assert summary["publication_eligible"] is False
+
+    rxn_manifest = json.loads((out_dir / "rxn_export_v1" / "rxn_manifest.json").read_text(encoding="utf-8"))
+    assert rxn_manifest["basis_downgrade"] is True
+    assert rxn_manifest["publication_eligible"] is False
+    md_text = (out_dir / "stationary_table.md").read_text(encoding="utf-8")
+    assert "`basis_downgrade=true`" in md_text
