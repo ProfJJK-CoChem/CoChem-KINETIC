@@ -1333,8 +1333,6 @@ def run_cineb_aimnet2(
         raise ValueError("CI-NEB requires at least 3 images.")
 
     t0 = time.perf_counter()
-    base_calc = build_aimnet2_calculator(charge, multiplicity) if calc is None else calc
-
     # Rigidly align end_coords onto start_coords (Kabsch) to prevent artificial rotation in IDPP interpolation
     a0 = np.asarray(start_coords, dtype=np.float64)
     b0 = np.asarray(end_coords, dtype=np.float64)
@@ -1346,22 +1344,44 @@ def run_cineb_aimnet2(
         at = Atoms(symbols=symbols, positions=pos.copy())
         at.info["charge"] = int(charge)
         at.info["spin"] = int(multiplicity)
-        at.calc = base_calc
         images.append(at)
 
+    # Interpolate IDPP/linear path BEFORE attaching AIMNet2 calculators so IDPP never mutates MLFF state
+    neb_interp = NEB(images, k=k_spring, climb=False, method="improvedtangent")
+    try:
+        neb_interp.interpolate(method="idpp", mic=False)
+    except Exception:
+        neb_interp.interpolate(method="linear", mic=False)
+
+    # AIMNet2ASE holds mutable per-atoms caches that corrupt energies (+4-6 eV) and downstream Hessians
+    # when shared across NEB images via allow_shared_calculator=True. Instantiate an independent
+    # AIMNet2ASE calculator per image whenever running on AIMNet2; allow shared calc only for stateless
+    # custom calculators injected in bounded tests.
+    is_aimnet = calc is None or ("aimnet" in type(calc).__name__.lower()) or ("aimnet" in type(calc).__module__.lower())
+    if is_aimnet:
+        model_name = getattr(calc, "model_name", None) or "aimnet2"
+        open_shell_ok = bool(int(multiplicity) > 1)
+        for at in images:
+            at.calc = build_aimnet2_calculator(
+                charge=charge,
+                multiplicity=multiplicity,
+                model=model_name,
+                open_shell_qualified=open_shell_ok,
+            )
+    else:
+        for at in images:
+            at.calc = calc
+
     def _make_neb(climb: bool) -> Any:
+        if is_aimnet:
+            return NEB(images, k=k_spring, climb=climb, method="improvedtangent")
         try:
             return NEB(images, k=k_spring, climb=climb, method="improvedtangent", allow_shared_calculator=True)
         except TypeError:
             return NEB(images, k=k_spring, climb=climb, method="improvedtangent")
 
-    neb_init = _make_neb(climb=False)
-    try:
-        neb_init.interpolate(method="idpp", mic=False)
-    except Exception:
-        neb_init.interpolate(method="linear", mic=False)
-
     # Stage 1: regular NEB pre-relaxation
+    neb_init = _make_neb(climb=False)
     opt1 = FIRE(neb_init, logfile=None)
     opt1.run(fmax=max(fmax * 2.5, 0.20), steps=max_steps // 2)
 
