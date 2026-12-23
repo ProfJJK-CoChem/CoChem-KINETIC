@@ -10,10 +10,14 @@ imaginary-mode vectors, plus Kabsch heavy-atom RMSD and bond-graph endpoint veri
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+
+# Exact CODATA 2018 eV -> kcal/mol conversion factor matching ASE / AIMNet2
+EV_TO_KCAL: float = 23.06054783061903
 
 # Standard Pyykko / Alvarez covalent radii (Angstrom) for bond-graph verification
 COVALENT_RADII_ANG: dict[str, float] = {
@@ -342,11 +346,22 @@ class IRCTracerEngine:
         max_steps: int = 80,
         rmsd_tol: float = 0.15,
         covalent_scale: float = 1.25,
+        rotamer_rmsd_tol: float | None = 0.35,
+        rotamer_energy_tol_kcal: float = 1.5,
+        energy_to_kcal: float = EV_TO_KCAL,
+        ref_a_energy: float | None = None,
+        ref_b_energy: float | None = None,
     ) -> dict[str, Any]:
         """
         Runs bidirectional mass-weighted IRC, optionally relaxes both endpoints to
         their local minima, and verifies heavy-atom RMSD and covalent bond-graph
         connectivity against reference stationary points (ref_a, ref_b).
+
+        Supports a fail-closed bond-graph-verified rotamer equivalence rule: if an
+        endpoint has identical covalent bond graph, heavy-atom Kabsch-Hungarian
+        RMSD within ``(rmsd_tol, rotamer_rmsd_tol]``, and relaxed energy within
+        ``|Delta E| <= rotamer_energy_tol_kcal`` of the reference stationary point,
+        it is accepted as a conformational rotamer of that minimum.
         """
         path_coords, path_energies = self.trace_irc_path(
             ts_coords=ts_coords,
@@ -371,6 +386,8 @@ class IRCTracerEngine:
         if relax_fn is not None:
             rev_end, rev_energy = relax_fn(rev_end)
             fwd_end, fwd_energy = relax_fn(fwd_end)
+            rev_energy = float(rev_energy)
+            fwd_energy = float(fwd_energy)
 
         # Evaluate both pairings: (rev->A, fwd->B) vs (rev->B, fwd->A)
         rmsd_ra = heavy_atom_kabsch_hungarian_rmsd(symbols, rev_end, ref_a_coords)
@@ -381,12 +398,14 @@ class IRCTracerEngine:
         if (rmsd_ra + rmsd_fb) <= (rmsd_rb + rmsd_fa):
             orientation = "reverse->A, forward->B"
             end_a, end_b = rev_end, fwd_end
+            end_a_energy, end_b_energy = float(rev_energy), float(fwd_energy)
             rmsd_a, rmsd_b = rmsd_ra, rmsd_fb
             rev_rmsd, fwd_rmsd = rmsd_ra, rmsd_fb
             rev_matched_ref, fwd_matched_ref = "A", "B"
         else:
             orientation = "forward->A, reverse->B"
             end_a, end_b = fwd_end, rev_end
+            end_a_energy, end_b_energy = float(fwd_energy), float(rev_energy)
             rmsd_a, rmsd_b = rmsd_fa, rmsd_rb
             rev_rmsd, fwd_rmsd = rmsd_rb, rmsd_fa
             rev_matched_ref, fwd_matched_ref = "B", "A"
@@ -399,11 +418,93 @@ class IRCTracerEngine:
         graph_match_a = graph_end_a == graph_ref_a
         graph_match_b = graph_end_b == graph_ref_b
 
-        connected = (rmsd_a < rmsd_tol and rmsd_b < rmsd_tol) or (
-            graph_match_a and graph_match_b and rmsd_a < rmsd_tol and rmsd_b < rmsd_tol
+        rotamer_tol_val: float | None = (
+            float(rotamer_rmsd_tol)
+            if (
+                rotamer_rmsd_tol is not None
+                and not isinstance(rotamer_rmsd_tol, bool)
+                and math.isfinite(float(rotamer_rmsd_tol))
+            )
+            else None
         )
-        # Strict check: both heavy-atom RMSD < rmsd_tol AND bond graph match
-        strict_connected = (rmsd_a < rmsd_tol) and (rmsd_b < rmsd_tol) and graph_match_a and graph_match_b
+        rotamer_enabled = (
+            rotamer_tol_val is not None
+            and math.isfinite(float(rmsd_tol))
+            and rotamer_tol_val > float(rmsd_tol)
+        )
+        rotamer_e_tol_val: float | None = (
+            float(rotamer_energy_tol_kcal)
+            if (
+                rotamer_energy_tol_kcal is not None
+                and not isinstance(rotamer_energy_tol_kcal, bool)
+                and math.isfinite(float(rotamer_energy_tol_kcal))
+            )
+            else None
+        )
+        rotamer_e_tol_valid = (rotamer_e_tol_val is not None) and (rotamer_e_tol_val >= 0.0)
+        e_scale_valid = math.isfinite(float(energy_to_kcal))
+
+        def _eval_endpoint(
+            rmsd_val: float,
+            graph_match: bool,
+            end_energy: float,
+            ref_coords: np.ndarray,
+            ref_energy: float | None,
+        ) -> tuple[bool, bool, float | None]:
+            rmsd_finite = math.isfinite(float(rmsd_val))
+            exact_ok = bool(rmsd_finite and (rmsd_val < rmsd_tol) and graph_match)
+            ref_e_provided = (
+                ref_energy is not None
+                and not isinstance(ref_energy, bool)
+                and math.isfinite(float(ref_energy))
+            )
+            delta_e_kcal: float | None = None
+            if ref_e_provided and math.isfinite(float(end_energy)) and e_scale_valid:
+                delta_e_kcal = float((float(end_energy) - float(ref_energy)) * float(energy_to_kcal))
+
+            rotamer_ok = False
+            if (
+                (not exact_ok)
+                and graph_match
+                and rotamer_enabled
+                and rmsd_finite
+                and (rotamer_tol_val is not None)
+                and (rmsd_val <= rotamer_tol_val)
+            ):
+                if ref_e_provided:
+                    e_ref = float(ref_energy)  # type: ignore[arg-type]
+                else:
+                    e_ref = float(grad_fn(ref_coords)[0])
+                if math.isfinite(float(end_energy)) and math.isfinite(e_ref) and e_scale_valid:
+                    delta_e_kcal = float((float(end_energy) - e_ref) * float(energy_to_kcal))
+                    if rotamer_e_tol_valid and math.isfinite(delta_e_kcal):
+                        rotamer_ok = bool(abs(delta_e_kcal) <= rotamer_e_tol_val)  # type: ignore[operator]
+                else:
+                    delta_e_kcal = None
+                    rotamer_ok = False
+
+            endpoint_ok = bool(exact_ok or rotamer_ok)
+            return endpoint_ok, rotamer_ok, delta_e_kcal
+
+        endpoint_ok_a, rotamer_match_a, delta_e_a_kcal = _eval_endpoint(
+            rmsd_a, graph_match_a, end_a_energy, ref_a_coords, ref_a_energy
+        )
+        endpoint_ok_b, rotamer_match_b, delta_e_b_kcal = _eval_endpoint(
+            rmsd_b, graph_match_b, end_b_energy, ref_b_coords, ref_b_energy
+        )
+
+        # Truthful strict-RMSD flag (both endpoints strictly < rmsd_tol)
+        connected_rmsd = bool(
+            math.isfinite(float(rmsd_a))
+            and math.isfinite(float(rmsd_b))
+            and (rmsd_a < rmsd_tol)
+            and (rmsd_b < rmsd_tol)
+        )
+        # Strict check: each endpoint matches exact RMSD + bond graph OR bond-graph-verified rotamer equivalence
+        strict_connected = bool(endpoint_ok_a and endpoint_ok_b)
+        connected_via_rotamer_tolerance = bool(
+            strict_connected and (rotamer_match_a or rotamer_match_b)
+        )
 
         return {
             "path_coords": path_coords,
@@ -425,6 +526,13 @@ class IRCTracerEngine:
             "rmsd_b_ang": float(rmsd_b),
             "bond_graph_match_a": bool(graph_match_a),
             "bond_graph_match_b": bool(graph_match_b),
-            "connected_rmsd": bool(connected),
+            "rotamer_match_a": bool(rotamer_match_a),
+            "rotamer_match_b": bool(rotamer_match_b),
+            "connected_via_rotamer_tolerance": bool(connected_via_rotamer_tolerance),
+            "endpoint_a_delta_e_kcal": delta_e_a_kcal,
+            "endpoint_b_delta_e_kcal": delta_e_b_kcal,
+            "rotamer_rmsd_tol_ang": rotamer_tol_val,
+            "rotamer_energy_tol_kcal": rotamer_e_tol_val,
+            "connected_rmsd": bool(connected_rmsd),
             "connected_strict": bool(strict_connected),
         }
