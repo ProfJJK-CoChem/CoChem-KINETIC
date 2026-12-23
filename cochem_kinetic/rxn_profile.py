@@ -1739,6 +1739,10 @@ def verify_ts_irc_aimnet2(
     max_steps: int = 200,
     rmsd_tol: float = 0.15,
     grad_tol: float = 5e-4,
+    rotamer_rmsd_tol: float | None = 0.35,
+    rotamer_energy_tol_kcal: float = 1.5,
+    ref_a_energy: float | None = None,
+    ref_b_energy: float | None = None,
 ) -> dict[str, Any]:
     """Runs fixed mass-weighted bidirectional IRC + endpoint relaxation on AIMNet2."""
     eff_calc = build_aimnet2_calculator(charge, multiplicity) if calc is None else calc
@@ -1766,6 +1770,11 @@ def verify_ts_irc_aimnet2(
         relax_fn=_relax_fn,
         max_steps=max_steps,
         rmsd_tol=rmsd_tol,
+        rotamer_rmsd_tol=rotamer_rmsd_tol,
+        rotamer_energy_tol_kcal=rotamer_energy_tol_kcal,
+        energy_to_kcal=EV_TO_KCAL,
+        ref_a_energy=ref_a_energy,
+        ref_b_energy=ref_b_energy,
     )
     res["wall_seconds"] = round(time.perf_counter() - t0, 3)
     return res
@@ -2962,11 +2971,25 @@ def assemble_and_export_profile(
         md_lines.extend(["", "## Bidirectional Mass-Weighted IRC Connectivity Verification", ""])
         md_lines.append("| TS | Orientation | Max COM Drift (A) | RMSD End A (A) | RMSD End B (A) | Graph A | Graph B | Strict Connected |")
         md_lines.append("| --- | --- | ---: | ---: | ---: | --- | --- | --- |")
+        any_md_rotamer = False
         for ts_name, irc in irc_reports.items():
+            strict_val = irc.get("connected_strict")
+            via_rot = bool(irc.get("connected_via_rotamer_tolerance", False))
+            if strict_val is True and via_rot:
+                any_md_rotamer = True
+                strict_label = "True (rotamer)"
+            else:
+                strict_label = str(strict_val)
             md_lines.append(
                 f"| {ts_name} | {irc.get('orientation', '-')} | {irc.get('max_com_drift_ang', float('nan')):.3e} | "
                 f"{irc.get('rmsd_a_ang', float('nan')):.4f} | {irc.get('rmsd_b_ang', float('nan')):.4f} | "
-                f"{irc.get('bond_graph_match_a')} | {irc.get('bond_graph_match_b')} | {irc.get('connected_strict')} |"
+                f"{irc.get('bond_graph_match_a')} | {irc.get('bond_graph_match_b')} | {strict_label} |"
+            )
+        if any_md_rotamer:
+            md_lines.append("")
+            md_lines.append(
+                "_Note: `True (rotamer)` indicates bond-graph-verified rotamer equivalence "
+                "(identical covalent bond graph, heavy-atom RMSD <= rotamer tolerance, and |Delta E| <= energy tolerance)._"
             )
 
     cpu_bench_rows = [
@@ -3182,6 +3205,8 @@ def assemble_and_export_profile(
             rxn_export_states[ts_name]["irc_forward_rmsd_angstrom"] = fwd_rmsd
             rxn_export_states[ts_name]["irc_reverse_rmsd_angstrom"] = rev_rmsd
             rxn_export_states[ts_name]["irc_matched_minima"] = matched_minima
+            if isinstance(v.get("connected_via_rotamer_tolerance"), bool):
+                rxn_export_states[ts_name]["connected_via_rotamer_tolerance"] = v["connected_via_rotamer_tolerance"]
             if fwd_xyz_rel is not None:
                 rxn_export_states[ts_name]["irc_forward_endpoint_xyz_relpath"] = fwd_xyz_rel
             if rev_xyz_rel is not None:
@@ -3190,6 +3215,8 @@ def assemble_and_export_profile(
             stationary_point_status[ts_name]["irc_forward_rmsd_angstrom"] = fwd_rmsd
             stationary_point_status[ts_name]["irc_reverse_rmsd_angstrom"] = rev_rmsd
             stationary_point_status[ts_name]["irc_matched_minima"] = matched_minima
+            if isinstance(v.get("connected_via_rotamer_tolerance"), bool):
+                stationary_point_status[ts_name]["connected_via_rotamer_tolerance"] = v["connected_via_rotamer_tolerance"]
 
     clean_states: dict[str, Any] = {}
     for st in ordered_states:
@@ -3290,6 +3317,9 @@ def assemble_and_export_profile(
         "irc": {
             "connected": all_irc_connected,
             "all_connected_strict": all_irc_connected,
+            "connected_via_rotamer_tolerance": any(
+                bool(v.get("connected_via_rotamer_tolerance", False)) for v in clean_irc.values()
+            ),
             "by_ts": clean_irc,
         },
         "stationary_points": rxn_export_states,

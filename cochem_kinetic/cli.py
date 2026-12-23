@@ -572,6 +572,15 @@ def _run_mlff_stage(
         write_xyz(work_xyz_dir / f"{st}.xyz", symbols, relaxed[st], f"{case_name} {st} AIMNet2")
 
     # 6. Bidirectional mass-weighted IRC verification & active-bond displacement check for every TS
+    def _ref_energy_ev(st_name: str) -> float | None:
+        opt_e = opt_logs.get(st_name, {}).get("energy_ev")
+        if isinstance(opt_e, (int, float)) and not isinstance(opt_e, bool) and math.isfinite(float(opt_e)):
+            return float(opt_e)
+        hess_e = hessians.get(st_name, {}).get("aimnet2_energy_ev")
+        if isinstance(hess_e, (int, float)) and not isinstance(hess_e, bool) and math.isfinite(float(hess_e)):
+            return float(hess_e)
+        return None
+
     irc_reports: dict[str, Any] = {}
     active_bond_reports: dict[str, Any] = {}
     irc_frames_combined: list[np.ndarray] = []
@@ -591,6 +600,8 @@ def _run_mlff_stage(
                 multiplicity=mult,
                 calc=calc,
                 rmsd_tol=0.15,
+                ref_a_energy=_ref_energy_ev(left_st),
+                ref_b_energy=_ref_energy_ev(right_st),
             )
             ep_a_coords = irc.get("endpoint_a_coords")
             ep_b_coords = irc.get("endpoint_b_coords")
