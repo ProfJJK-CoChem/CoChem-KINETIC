@@ -10,7 +10,7 @@
 
 ## 1. Module Overview
 
-`CoChem-KINETIC` is the microkinetic modeling, transition-state theory (TST), tunneling, RRKM, and reaction-coordinate profile engine for the **CoChem Pipeline 5.0.0** ecosystem. It bridges electronic-structure stationary points and spectroscopic properties into macroscopic, temperature- and pressure-dependent rate constants and auditable reaction profiles.
+`CoChem-KINETIC` is the microkinetic modeling, transition-state theory (TST), tunneling, RRKM, and reaction-coordinate profile engine for the **CoChem Pipeline 6.0.0** ecosystem. It bridges electronic-structure stationary points and spectroscopic properties into macroscopic, temperature- and pressure-dependent rate constants and auditable reaction profiles.
 
 ### Ecosystem Integration
 
@@ -26,7 +26,7 @@
 - **Quantum Tunneling Corrections:** Asymmetric Eckart tunneling (`cochem_kinetic.math.tunneling.calculate_eckart_tunneling`), Wigner tunneling with cryogenic safeguard (`calculate_wigner_correction`), and Skodje–Truhlar high-barrier tunneling (`kinetic_core.thermo.skodje_truhlar_tunneling_correction`).
 - **Microcanonical RRKM & Master Equation:** Exact Beyer–Swinehart direct-count density and sum of states (`cochem_kinetic.engine.rrkm_theory.RRKMSolver`) and collision energy-transfer bounding (`cochem_kinetic.engine.master_equation.MasterEquation`).
 - **Solution-Phase Diffusion Limits:** Stokes–Einstein / Smoluchowski bimolecular encounter limits (`cochem_kinetic.literature.diffusion_mapping.SmoluchowskiDiffusionEngine`).
-- **Charge-Aware Reaction-Profile Pipeline (`cochem_kinetic/rxn_profile.py`):** End-to-end AIMNet2 CI-NEB, Sella / Eckart-projected P-RFO saddle polish, central-difference Eckart-projected Hessian, bidirectional mass-weighted IRC verification, and PySCF / GPU4PySCF Method Matrix v4 DF-wB97M-V/def2-TZVPP (native VV10, no Grimme D3/D4) + PCM/ddCOSMO single-point assembly for CHEM 312L workflows (both 5-point stepwise and 2-endpoint auto 3-point/5-point modes).
+- **Charge-Aware Reaction-Profile Pipeline (`cochem_kinetic/rxn_profile.py`):** End-to-end AIMNet2 CI-NEB, Sella / Eckart-projected P-RFO saddle polish, central-difference Eckart-projected Hessian, bidirectional mass-weighted IRC verification, and PySCF / GPU4PySCF DF-wB97M-V/def2-TZVPP(D) (native VV10, no Grimme D3/D4; `--auto-diffuse-anions` upgrades `Q < 0` to `def2-TZVPPD`) + PCM/ddCOSMO single-point assembly for CHEM 312L workflows (both 5-point stepwise and 2-endpoint auto 3-point/5-point modes).
 
 ---
 
@@ -78,7 +78,7 @@ cochem-kinetic rxn-profile \
     --dft-engine cpu
 ```
 
-For vacuum FTMW-consistent benchmarking alongside `CoChem-SPYFY`, add `--gas-phase-ftmw-lock` (forces gas phase with `eps = 1.0`). To split AIMNet2 and PySCF across separate Python environments, use `--stage validate|mlff|dft|assemble` or supply `--aimnet-python` / `--pyscf-python`.
+For vacuum FTMW-consistent benchmarking alongside `CoChem-SPYFY`, add `--gas-phase-ftmw-lock` (forces gas phase with `eps = 1.0`). To split AIMNet2 and PySCF across separate Python environments or run parallel per-state DFT shards, use `--stage validate|mlff|dft|dft_single|merge_dft|assemble` or supply `--aimnet-python` / `--pyscf-python`.
 
 ---
 
@@ -97,4 +97,4 @@ For vacuum FTMW-consistent benchmarking alongside `CoChem-SPYFY`, add `--gas-pha
 If `CoChem-KINETIC` is used in published work, cite the CoChem ecosystem:
 - *Klaassen, J. J. et al. "CoChem: A Differentiable Tensor Framework for Heterogeneous Ab Initio Workflows." (2026)*
 
-Licensed under the CoChem Academic License. See [LICENSE](LICENSE).
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE).

@@ -1,2 +1,6 @@
-benchmarks/** text eol=lf
-benchmarks/**/*.csv text eol=crlf
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.pdf binary
+*.zip binary
+*.h5 binary
