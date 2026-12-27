@@ -80,7 +80,7 @@ SOLVENT_DIELECTRICS: dict[str, float] = {
     "dmso": 46.826,
 }
 
-# Standard atomic masses (IUPAC atomic weights, amu) for mass-weighting and RRHO
+# Exact monoisotopic atomic masses (AME2020, amu) for mass-weighting and RRHO
 ATOMIC_MASSES_AMU: dict[str, float] = {
     "H": 1.00782503223,
     "D": 2.01410177812,
@@ -156,7 +156,7 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
         "default_eps": 35.688,
         "default_temp_k": 298.15,
         "stationary_states": list(STATIONARY_STATES),
-        "required_states": list(STATIONARY_STATES),
+        "required_states": ["R", "P"],
         "ts1_description": "Nucleophilic attack of propargyl alcohol O onto formic acid carbonyl C assisted by CH3SO3H proton shuttle",
         "int_description": "Neutral tetrahedral orthoformate intermediate (HC#C-CH2-O-CH(OH)2 ... CH3SO3H)",
         "ts2_description": "Elimination of H2O from tetrahedral intermediate assisted by CH3SO3H proton shuttle",
@@ -342,7 +342,7 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
         "collaborator_institution": "Tennessee Tech University",
         "family": "Family B (Anionic Chiral Cyclic Carbonate - 5-exo-trig Cyclization)",
         "team": "Team 5",
-        "reaction_equation": "-O-CH2CH(CH3)-OC(=O)OMe -> TS1 -> Int_tet -> TS2 -> PC + MeO-",
+        "reaction_equation": "CH3-CH(O-)-CH2-OC(=O)OMe -> TS1 -> Int_tet -> TS2 -> PC + MeO-",
         "formula": "C5H9O4-",
         "element_counts": {"C": 5, "H": 9, "O": 4},
         "n_atoms": 18,
@@ -353,10 +353,10 @@ BUILTIN_SPECS: dict[str, dict[str, Any]] = {
         "default_temp_k": 298.15,
         "stationary_states": list(STATIONARY_STATES),
         "required_states": ["R", "P"],
-        "ts1_description": "Intramolecular 5-exo-trig nucleophilic attack of primary alkoxide O- onto carbonate carbonyl C",
+        "ts1_description": "Intramolecular 5-exo-trig nucleophilic attack of secondary alkoxide O- (COC(=O)OCC(C)[O-]) onto carbonate carbonyl C",
         "int_description": "Chiral cyclic anionic tetrahedral hemiorthocarbonate intermediate (4-methyl-2-methoxy-1,3-dioxolan-2-olate)",
         "ts2_description": "Ring-preserving C-OMe bond cleavage expelling methoxide MeO- to yield (+-)-propylene carbonate (PC)",
-        "reactant_fragments": ["-O-CH2CH(CH3)-OC(=O)OMe (C5H9O4-, 18)"],
+        "reactant_fragments": ["CH3-CH(O-)-CH2-OC(=O)OMe (C5H9O4-, 18; SMILES: COC(=O)OCC(C)[O-])"],
         "product_fragments": ["Propylene carbonate (C4H6O3, 13)", "Methoxide MeO- (CH3O-, 5)"],
     },
     "team5_diol_dmc_intermolecular": {

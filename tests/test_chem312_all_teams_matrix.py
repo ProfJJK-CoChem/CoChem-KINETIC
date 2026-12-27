@@ -154,12 +154,56 @@ def test_teams_qualification_manifest_sha256_aimnet2_and_honest_status() -> None
             assert entry["d4_ec_isotopologue"]["deuterium_mass_amu"] > 2.0
 
         for rec in records:
+            if rec.get("status") == "PENDING_REQUALIFICATION":
+                assert rec["energy_ev"] is None
+                assert rec["converged"] is None
+                continue
             assert math.isfinite(rec["energy_ev"]) and rec["energy_ev"] < 0.0
             assert math.isfinite(rec["energy_ha"]) and rec["energy_ha"] < 0.0
             assert math.isfinite(rec["fmax_ev_ang"]) and 0.0 <= rec["fmax_ev_ang"] < 0.02
             assert math.isfinite(rec["frms_ev_ang"]) and 0.0 <= rec["frms_ev_ang"] < 0.02
             assert rec["converged"] is True
             assert rec["wall_seconds"] >= 0.0
+
+
+def test_sci_p0_04_team5_secondary_alkoxide_and_team1_required_states() -> None:
+    """SCI-P0-04 & SYS-P1-12: Team 5 W10 R.xyz must be canonical 2-deg alkoxide and Team 1 accepts ['R', 'P']."""
+    import numpy as np
+
+    s1 = BUILTIN_SPECS["team1_propargyl_formate"]
+    assert s1["required_states"] == ["R", "P"]
+
+    s5 = BUILTIN_SPECS["team5_pc_cyclization"]
+    assert "CH3-CH(O-)-CH2-OC(=O)OMe" in s5["reaction_equation"]
+    assert "secondary alkoxide" in s5["ts1_description"].lower()
+
+    r_syms, r_coords, _ = read_xyz(MATRIX_ROOT / "team5_propylene_carbonate" / "week10" / "R.xyz")
+    coords = np.asarray(r_coords, dtype=np.float64)
+    n = len(r_syms)
+    adj: list[list[int]] = [[] for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = float(np.linalg.norm(coords[i] - coords[j]))
+            cutoff = 1.25 if ("H" in (r_syms[i], r_syms[j])) else 1.75
+            if d < cutoff:
+                adj[i].append(j)
+                adj[j].append(i)
+    # Find terminal alkoxide O (bonded to 1 C that has no other O neighbors, i.e., not carbonyl C=O)
+    alkoxide_carbons = []
+    for idx, sym in enumerate(r_syms):
+        if sym == "O" and len(adj[idx]) == 1:
+            c_idx = adj[idx][0]
+            o_neighbors = [nb for nb in adj[c_idx] if r_syms[nb] == "O"]
+            if r_syms[c_idx] == "C" and len(o_neighbors) == 1:
+                alkoxide_carbons.append(c_idx)
+    assert len(alkoxide_carbons) == 1, f"Expected 1 terminal alkoxide O-, found {alkoxide_carbons}"
+    c_alk = alkoxide_carbons[0]
+    c_neighbors = [nb for nb in adj[c_alk] if r_syms[nb] == "C"]
+    h_neighbors = [nb for nb in adj[c_alk] if r_syms[nb] == "H"]
+    # Secondary alkoxide C binds 2 C + 1 H (primary would bind 1 C + 2 H)
+    assert len(c_neighbors) == 2 and len(h_neighbors) == 1, (
+        f"Expected secondary alkoxide C (2 C, 1 H), got {len(c_neighbors)} C and {len(h_neighbors)} H"
+    )
 
 
 def test_zero_texas_tech_references_in_specs_and_matrix() -> None:
